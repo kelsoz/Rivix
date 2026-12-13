@@ -112,9 +112,9 @@ pub(crate) fn prepare_screenshot_overlay(
         foundation::{NSArray, NSAutoreleasePool, NSDictionary, NSInteger, NSString},
     };
     use objc::{msg_send, sel, sel_impl};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::RawWindowHandle;
 
-    let Ok(raw) = window.window_handle() else {
+    let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::AppKit(raw) = raw.as_raw() else {
