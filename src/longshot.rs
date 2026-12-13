@@ -622,6 +622,8 @@ struct LongStitcher {
     pixels: Vec<u8>,
     /// 上一张已接受画面，只与它匹配以限制重复内容的搜索范围。
     previous: RgbaImage,
+    /// 与 previous 同步更新，忽略帧不会改变匹配基准。
+    previous_rows: Vec<u8>,
     /// 像素上限。
     max_pixels: u64,
     /// 是否因像素或内存边界提前结束，交付时明确提示用户。
@@ -647,6 +649,13 @@ impl LongStitcher {
             width,
             height,
             pixels: initial.clone().into_raw(),
+            previous_rows: row_signatures(
+                initial.as_raw(),
+                width,
+                0,
+                height,
+                row_sample_count(width),
+            ),
             previous: initial,
             max_pixels,
             limited: false,
@@ -670,24 +679,29 @@ impl LongStitcher {
         let min_overlap = (frame.height() / 8)
             .max(24)
             .min(frame.height().saturating_sub(1).max(1));
-        let max_shift = frame.height().saturating_sub(min_overlap);
+        // 固定工具栏只在首帧保留。两帧从顶部开始逐行完全相同才跳过，
+        // 最多跳过半屏；移动正文仍须满足原来的最小重叠量。
+        let row_bytes = self.width as usize * 4;
+        let fixed = self
+            .previous
+            .as_raw()
+            .chunks_exact(row_bytes)
+            .zip(frame.as_raw().chunks_exact(row_bytes))
+            .take((frame.height() / 2) as usize)
+            .take_while(|(a, b)| a == b)
+            .count() as u32;
+        let max_shift = (frame.height() - fixed).saturating_sub(min_overlap);
         if max_shift == 0 {
             return StitchOutcome::Ignored;
         }
-        let row_bytes = self.width as usize * 4;
         let sample_count = row_sample_count(self.width);
-        let base_rows = row_signatures(
-            self.previous.as_raw(),
-            self.width,
-            1,
-            frame.height(),
-            sample_count,
-        );
+        let stride = sample_count * 3;
+        let offset = fixed as usize * stride;
         let frame_rows =
             row_signatures(frame.as_raw(), self.width, 0, frame.height(), sample_count);
         let candidates = row_vote_candidates(
-            &base_rows,
-            &frame_rows,
+            &self.previous_rows[offset + stride..],
+            &frame_rows[offset..],
             sample_count,
             1,
             max_shift,
@@ -698,7 +712,8 @@ impl LongStitcher {
         let mut verified: Vec<(u32, u32)> = candidates
             .into_iter()
             .map(|(_, _, shift)| {
-                let error = sampled_row_error(self.previous.as_raw(), frame, self.width, shift, 4);
+                let error =
+                    sampled_row_error(self.previous.as_raw(), frame, self.width, shift, fixed, 4);
                 (error, shift)
             })
             .collect();
@@ -733,7 +748,9 @@ impl LongStitcher {
         }
         self.pixels.extend_from_slice(&frame.as_raw()[start..]);
         self.height += shift;
-        self.previous = frame.clone();
+        let previous_pixels: &mut [u8] = self.previous.as_mut();
+        previous_pixels.copy_from_slice(frame.as_raw());
+        self.previous_rows = frame_rows;
         StitchOutcome::Appended
     }
 
@@ -777,19 +794,12 @@ fn row_signatures(pixels: &[u8], width: u32, start: u32, end: u32, sample_count:
 
 /// 比较两行水平采样特征的平均 RGB 误差。
 fn signature_row_error(base: &[u8], frame: &[u8]) -> u32 {
-    let mut total = 0u64;
-    let mut samples = 0u64;
-    for (base, frame) in base
-        .as_chunks::<3>()
-        .0
+    let samples = base.len() as u64;
+    let total: u64 = base
         .iter()
-        .zip(frame.as_chunks::<3>().0.iter())
-    {
-        for channel in 0..3 {
-            total += (base[channel] as i32 - frame[channel] as i32).unsigned_abs() as u64;
-            samples += 1;
-        }
-    }
+        .zip(frame)
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum();
     total
         .checked_div(samples)
         .map_or(u32::MAX, |average| average as u32)
@@ -820,6 +830,11 @@ fn row_vote_candidates(
                 (error, shift)
             })
             .collect();
+        // 只需前四名及第五名（判断并列弃权），无需对所有位移排序。
+        if matches.len() > 5 {
+            matches.select_nth_unstable(4);
+            matches.truncate(5);
+        }
         matches.sort_unstable();
         let Some(&(best_error, _)) = matches.first() else {
             continue;
@@ -861,6 +876,7 @@ fn sampled_row_error(
     frame: &RgbaImage,
     width: u32,
     shift: u32,
+    fixed: u32,
     row_step: usize,
 ) -> u32 {
     let base_height = (base.len() / (width as usize * 4)) as u32;
@@ -868,9 +884,14 @@ fn sampled_row_error(
     let row_bytes = width as usize * 4;
     let mut total = 0u64;
     let mut samples = 0u64;
-    for row in (0..overlap as usize).step_by(row_step) {
+    for row in (fixed as usize..overlap as usize).step_by(row_step) {
         let base_row = (shift as usize + row) * row_bytes;
         let frame_row = row * row_bytes;
+        if base[base_row..base_row + row_bytes] == frame.as_raw()[frame_row..frame_row + row_bytes]
+        {
+            samples += u64::from(width) * 3;
+            continue;
+        }
         for pixel in (0..width as usize * 4).step_by(4) {
             for channel in 0..3 {
                 total += (base[base_row + pixel + channel] as i32
@@ -972,6 +993,54 @@ mod tests {
                 [value as u8, (value >> 8) as u8, (value >> 16) as u8]
             })
             .collect()
+    }
+
+    /// 模拟固定导航栏和下方滚动的图文区域。
+    fn toolbar_frame(offset: u32, height: u32) -> RgbaImage {
+        let colors = pattern_colors((height + offset) as usize);
+        RgbaImage::from_fn(640, height, |x, y| {
+            if y < 72 {
+                let button = (20..52).contains(&y) && x % 96 < 64;
+                return if button {
+                    image::Rgba([88, 112, 196, 255])
+                } else {
+                    image::Rgba([28, 32, 36, 255])
+                };
+            }
+            let row = y + offset;
+            let [r, g, b] = colors[row as usize];
+            if !(24..616).contains(&x) || row % 20 < 4 {
+                image::Rgba([245, 245, 245, 255])
+            } else {
+                image::Rgba([r, g, b, 255])
+            }
+        })
+    }
+
+    #[test]
+    fn keeps_fixed_toolbar_once_across_scrolls() {
+        let mut stitch = LongStitcher::new(toolbar_frame(0, 360)).unwrap();
+        for i in 1..=5 {
+            assert_eq!(
+                stitch.push(&toolbar_frame(i * 25, 360)),
+                StitchOutcome::Appended
+            );
+        }
+        assert_eq!(stitch.finish().unwrap(), toolbar_frame(0, 485));
+    }
+
+    #[test]
+    fn fixed_toolbar_alone_is_not_an_overlap() {
+        let mut stitch = LongStitcher::new(toolbar_frame(0, 360)).unwrap();
+        assert_eq!(
+            stitch.push(&toolbar_frame(480, 360)),
+            StitchOutcome::Ignored
+        );
+        assert_eq!(
+            stitch.push(&toolbar_frame(25, 360)),
+            StitchOutcome::Appended
+        );
+        assert_eq!(stitch.finish().unwrap(), toolbar_frame(0, 385));
     }
 
     /// 向下滚动三十行后，只追加三十行新内容。

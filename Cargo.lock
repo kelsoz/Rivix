@@ -4693,8 +4693,10 @@ version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "cocoa 0.27.0",
  "embed-resource",
  "image",
+ "objc",
  "quircs",
  "raw-window-handle",
  "rgpui",

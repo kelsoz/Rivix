@@ -10,8 +10,8 @@ use image::RgbaImage;
 use rgpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Rgba, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, fill, img,
-    point, prelude::*, px, rgb, rgba, size,
+    WindowBackgroundAppearance, WindowKind, WindowOptions, canvas, div, fill, img, point,
+    prelude::*, px, rgb, rgba, size,
 };
 
 use crate::{
@@ -75,16 +75,18 @@ fn open_picker(
             // 背景同样取 Opaque：底色是铺满全屏的冻结截图，不需要窗口级 alpha，
             // 而 X11 上的 ARGB visual 在 alpha 合成不可用时会让浮层整体不可见。
             titlebar: None,
-            window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+            window_bounds: Some(crate::window::screenshot_overlay_bounds(display_bounds)),
             // 指定目标显示器，副屏才能在自己的物理边界上铺开。
             display_id,
             window_background: WindowBackgroundAppearance::Opaque,
             kind: WindowKind::Overlay,
             focus: true,
-            show: true,
+            // On macOS, reveal after positioning the native panel.
+            show: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
+            crate::window::prepare_screenshot_overlay(window, display_id);
             // 浮层被系统直接关掉（Alt+F4 等）时结束整轮并复位状态机，避免卡在「截取中」。
             let main_for_close = main.clone();
             let session_for_close = session_for_build.clone();

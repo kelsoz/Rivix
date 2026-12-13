@@ -1,9 +1,9 @@
 //! 屏幕录制模块：支持框选后按比例/预设尺寸微调，以及基于 FFmpeg（NVENC 硬件加速 + 分段防崩溃 MP4 / GIF）的录制。
 
 use std::{
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
@@ -229,8 +229,10 @@ pub struct RecordSpec {
     /// 目标帧率。
     pub fps: u32,
     /// 是否录制系统声音（仅 MP4 生效）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub system_audio: bool,
     /// 是否录制麦克风（仅 MP4 生效）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub mic_audio: bool,
     /// 是否在录屏画面中叠加系统鼠标光标。
     pub show_cursor: bool,
@@ -334,9 +336,16 @@ fn cleanup_session(cx: &mut App) {
 }
 
 /// 取消录屏：关闭控制条、删除本次文件并只提示取消状态。
-fn finish_cancelled(main: &rgpui::Entity<RivixApp>, out_path: &Path, cx: &mut App) {
+fn finish_cancelled(main: &rgpui::Entity<RivixApp>, out_path: Option<&Path>, cx: &mut App) {
     cleanup_session(cx);
-    let _ = std::fs::remove_file(out_path);
+    if let Some(path) = out_path
+        && let Err(e) = std::fs::remove_file(path)
+    {
+        let msg = tr_fmt("rec.failed", &[("msg", &e.to_string())]);
+        main.update(cx, |state, cx| state.set_status(&msg, cx));
+        toast::show(cx, msg);
+        return;
+    }
     let msg = tr("rec.cancelled");
     main.update(cx, |state, cx| state.set_status(&msg, cx));
     toast::show(cx, msg);
@@ -375,17 +384,11 @@ fn find_ffmpeg() -> Option<PathBuf> {
     None
 }
 
+mod encoder;
+
 /// 探测 FFmpeg 是否可用 `h264_nvenc`（避免无 N 卡环境直接报错）。
 fn supports_nvenc(ffmpeg: &Path) -> bool {
-    let Ok(out) = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout).contains("h264_nvenc")
+    !cfg!(target_os = "macos") && encoder::probe(hidden_command(ffmpeg), &AtomicBool::new(false))
 }
 
 /// 查询当前录屏编码器就绪状态（缓存结果，供设置页实时展示徽章）。
@@ -400,14 +403,18 @@ pub fn encoder_capabilities() -> (bool, bool) {
 
 /// 构造不弹出控制台黑框的命令对象。
 fn hidden_command(program: &Path) -> Command {
-    let mut cmd = Command::new(program);
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 /// 启动一次录屏会话（打开置顶空心红框与悬浮控制条，后台通过 FFmpeg 子进程编码）。
@@ -474,25 +481,28 @@ pub fn start_recording(
     let spec_for_bg = spec.clone();
 
     cx.spawn(async move |cx| {
-        let sources = match sources_rx.await {
-            Ok(Ok(list)) if !list.is_empty() => list,
-            _ => {
-                cx.update(|cx| {
-                    if cancel_for_bg.load(Ordering::Relaxed) {
-                        finish_cancelled(&main, &out_for_bg, cx);
-                        return;
-                    }
-                    cleanup_session(cx);
-                    let msg = tr("cap.no_source");
-                    main.update(cx, |state, cx| state.set_status(&msg, cx));
-                    toast::show(cx, msg);
-                });
-                return;
-            }
-        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let executor = cx.background_executor().clone();
+        let sources =
+            match wait_for_record_startup(sources_rx, &stop_for_bg, deadline, &executor).await {
+                Some(Ok(Ok(list))) if !list.is_empty() => list,
+                _ => {
+                    cx.update(|cx| {
+                        if cancel_for_bg.load(Ordering::Relaxed) {
+                            finish_cancelled(&main, None, cx);
+                            return;
+                        }
+                        cleanup_session(cx);
+                        let msg = tr("cap.no_source");
+                        main.update(cx, |state, cx| state.set_status(&msg, cx));
+                        toast::show(cx, msg);
+                    });
+                    return;
+                }
+            };
 
         if cancel_for_bg.load(Ordering::Relaxed) {
-            cx.update(|cx| finish_cancelled(&main, &out_for_bg, cx));
+            cx.update(|cx| finish_cancelled(&main, None, cx));
             return;
         }
 
@@ -520,12 +530,19 @@ pub fn start_recording(
                 }
             });
 
-        let stream = match source.stream(&foreground, callback).await {
-            Ok(Ok(s)) => s,
+        let stream = match wait_for_record_startup(
+            source.stream(&foreground, callback),
+            &stop_for_bg,
+            deadline,
+            &executor,
+        )
+        .await
+        {
+            Some(Ok(Ok(s))) => s,
             _ => {
                 cx.update(|cx| {
                     if cancel_for_bg.load(Ordering::Relaxed) {
-                        finish_cancelled(&main, &out_for_bg, cx);
+                        finish_cancelled(&main, None, cx);
                         return;
                     }
                     cleanup_session(cx);
@@ -540,17 +557,24 @@ pub fn start_recording(
         // 保持 stream 在录制生命周期内存活，直到外部请求停止。
         let _keep_stream = stream;
         let out_for_pipeline = out_for_bg.clone();
-        let result = cx
+        let (reserved, result) = cx
             .background_executor()
             .spawn(async move {
-                run_ffmpeg_pipeline(
-                    &ffmpeg_path,
-                    &spec_for_bg,
-                    &out_for_pipeline,
-                    frame_rx,
-                    &stop_for_bg,
-                    &paused_for_bg,
-                    &elapsed_for_bg,
+                // Reserve before FFmpeg -y. Never unlink a pre-existing recording.
+                if let Err(e) = std::fs::File::create_new(&out_for_pipeline) {
+                    return (false, Err(e.to_string()));
+                }
+                (
+                    true,
+                    run_ffmpeg_pipeline(
+                        &ffmpeg_path,
+                        &spec_for_bg,
+                        &out_for_pipeline,
+                        frame_rx,
+                        &stop_for_bg,
+                        &paused_for_bg,
+                        &elapsed_for_bg,
+                    ),
                 )
             })
             .await;
@@ -558,7 +582,7 @@ pub fn start_recording(
         drop(_keep_stream);
         cx.update(|cx| {
             if cancel_for_bg.load(Ordering::Relaxed) {
-                finish_cancelled(&main, &out_for_bg, cx);
+                finish_cancelled(&main, reserved.then_some(out_for_bg.as_path()), cx);
                 return;
             }
             cleanup_session(cx);
@@ -573,7 +597,7 @@ pub fn start_recording(
                 }
                 Err(err) => {
                     // 仅当文件为空或未产生有效片段时才删除；若已录有内容则保留以防丢片。
-                    if std::fs::metadata(&out_path).is_ok_and(|m| m.len() < 1024) {
+                    if reserved && std::fs::metadata(&out_path).is_ok_and(|m| m.len() == 0) {
                         let _ = std::fs::remove_file(&out_path);
                     }
                     let msg = tr_fmt("rec.failed", &[("msg", &err)]);
@@ -588,6 +612,29 @@ pub fn start_recording(
     .detach();
 
     Ok(())
+}
+
+/// Capture setup also observes stop/cancel, before the supervisor owns a child.
+async fn wait_for_record_startup<T>(
+    job: impl std::future::Future<Output = T>,
+    stop: &AtomicBool,
+    deadline: Instant,
+    executor: &rgpui::BackgroundExecutor,
+) -> Option<T> {
+    crate::capture::first_frames::collect_until([job], async {
+        while !stop.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            executor
+                .timer(remaining.min(Duration::from_millis(25)))
+                .await;
+        }
+    })
+    .await
+    .pop()
+    .flatten()
 }
 
 /// 按 DisplayId 选取对应的系统捕获源（无精确匹配时回退主屏或首个源）。
@@ -688,42 +735,31 @@ fn run_ffmpeg_pipeline(
     spec: &RecordSpec,
     out_path: &Path,
     frame_rx: mpsc::Receiver<RgbaImage>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     paused: &Arc<AtomicBool>,
-    elapsed_ms: &AtomicU64,
+    elapsed_ms: &Arc<AtomicU64>,
 ) -> Result<PathBuf, String> {
     let width = (spec.crop_px.2 & !1).max(16);
     let height = (spec.crop_px.3 & !1).max(16);
     let fps = spec.fps.clamp(5, 60);
 
-    // 1. 若为 MP4 且开启了音频，先在 Windows 上创建命名管道并启动 WASAPI 写线程。
-    let want_audio = cfg!(target_os = "windows")
+    let use_nvenc = !cfg!(target_os = "macos")
         && spec.format == RecordFormat::Mp4
-        && (spec.system_audio || spec.mic_audio);
-    let audio_stop = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "windows")]
-    let mut audio_pipe_name: Option<String> = None;
-    #[cfg(target_os = "windows")]
-    let mut audio_thread: Option<std::thread::JoinHandle<()>> = None;
-    #[cfg(not(target_os = "windows"))]
-    let audio_pipe_name: Option<String> = None;
-    #[cfg(not(target_os = "windows"))]
-    let audio_thread: Option<std::thread::JoinHandle<()>> = None;
-
-    #[cfg(target_os = "windows")]
-    if want_audio && let Some((pipe_name, handle)) = wasapi_audio::create_audio_pipe() {
-        audio_pipe_name = Some(pipe_name);
-        let sys_on = spec.system_audio;
-        let mic_on = spec.mic_audio;
-        let s_flag = audio_stop.clone();
-        let p_flag = paused.clone();
-        audio_thread = Some(std::thread::spawn(move || {
-            wasapi_audio::serve_audio_pipe(handle, sys_on, mic_on, &s_flag, &p_flag);
-        }));
+        && encoder::probe(hidden_command(ffmpeg), stop);
+    if stop.load(Ordering::Acquire) {
+        return Err("no video frames captured".into());
     }
-
-    // 2. 构建 FFmpeg 命令行（MP4 启用 NVENC + 分段防崩溃 moov；GIF 启用调色板优化）。
-    let use_nvenc = spec.format == RecordFormat::Mp4 && supports_nvenc(ffmpeg);
+    // Reserve the pipe now but don't start a worker until FFmpeg has spawned.
+    #[cfg(windows)]
+    let audio = if spec.format == RecordFormat::Mp4 && (spec.system_audio || spec.mic_audio) {
+        wasapi_audio::create_audio_pipe()
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let audio_pipe_name = audio.as_ref().map(|(name, _)| name.as_str());
+    #[cfg(not(windows))]
+    let audio_pipe_name: Option<&str> = None;
     let mut cmd = hidden_command(ffmpeg);
     cmd.arg("-y")
         .args(["-f", "rawvideo"])
@@ -732,7 +768,7 @@ fn run_ffmpeg_pipeline(
         .args(["-framerate", &fps.to_string()])
         .args(["-i", "pipe:0"]);
 
-    if let Some(ref pipe) = audio_pipe_name {
+    if let Some(pipe) = audio_pipe_name {
         cmd.args(["-f", "s16le"])
             .args(["-ar", "48000"])
             .args(["-ac", "2"])
@@ -774,69 +810,75 @@ fn run_ffmpeg_pipeline(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let mut child: Child = cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "无法打开 FFmpeg 标准输入".to_string())?;
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
+    let mut child = cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_handle = std::thread::spawn(move || encoder::tail(stderr));
+
+    #[cfg(windows)]
+    let audio_thread = audio.map(|(_, pipe)| {
+        let stop = stop.clone();
+        let paused = paused.clone();
+        let (sys, mic) = (spec.system_audio, spec.mic_audio);
+        std::thread::spawn(move || wasapi_audio::serve_audio_pipe(pipe, sys, mic, &stop, &paused))
     });
 
-    // 3. 以恒定帧率向 FFmpeg stdin 输送裁剪后的 RGBA 帧。
-    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut frame_buf = vec![0u8; width as usize * height as usize * 4];
-    let mut last_img: Option<RgbaImage> = None;
-    let mut active_ns: u64 = 0;
-    let mut last_tick = Instant::now();
-    let mut next_frame_ns: u64 = 0;
-    let interval_ns = frame_interval.as_nanos() as u64;
-    let mut written_frames: u64 = 0;
+    let video = {
+        let stop = stop.clone();
+        let paused = paused.clone();
+        let elapsed_ms = elapsed_ms.clone();
+        std::thread::spawn(move || {
+            // 3. 以恒定帧率向 FFmpeg stdin 输送裁剪后的 RGBA 帧。
+            let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let mut frame_buf = vec![0u8; width as usize * height as usize * 4];
+            let mut last_img: Option<RgbaImage> = None;
+            let mut active_ns: u64 = 0;
+            let mut last_tick = Instant::now();
+            let mut next_frame_ns: u64 = 0;
+            let interval_ns = frame_interval.as_nanos() as u64;
+            let mut written_frames: u64 = 0;
 
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if !paused.load(Ordering::Relaxed) {
-            active_ns += now.duration_since(last_tick).as_nanos() as u64;
-            elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
-        }
-        last_tick = now;
+            while !stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if !paused.load(Ordering::Relaxed) {
+                    active_ns += now.duration_since(last_tick).as_nanos() as u64;
+                    elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
+                }
+                last_tick = now;
 
-        while let Ok(img) = frame_rx.try_recv() {
-            last_img = Some(img);
-        }
+                while let Ok(img) = frame_rx.try_recv() {
+                    last_img = Some(img);
+                }
 
-        if !paused.load(Ordering::Relaxed)
-            && active_ns >= next_frame_ns
-            && let Some(ref img) = last_img
-        {
-            pack_rgba_exact(img, width, height, &mut frame_buf);
-            if stdin.write_all(&frame_buf).is_err() {
-                break;
+                if !paused.load(Ordering::Relaxed)
+                    && active_ns >= next_frame_ns
+                    && let Some(ref img) = last_img
+                {
+                    pack_rgba_exact(img, width, height, &mut frame_buf);
+                    if stdin.write_all(&frame_buf).is_err() {
+                        break;
+                    }
+                    written_frames += 1;
+                    next_frame_ns += interval_ns;
+                }
+
+                std::thread::sleep(Duration::from_millis(6));
             }
-            written_frames += 1;
-            next_frame_ns += interval_ns;
-        }
 
-        std::thread::sleep(Duration::from_millis(6));
+            written_frames
+        })
+    };
+
+    // Drain and finalize normally first; a stuck writer cannot block supervision.
+    let result = encoder::supervise(child, stop, &video, encoder::FLUSH);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    #[cfg(windows)]
+    if let Some(audio) = audio_thread {
+        let _ = encoder::finish(audio, deadline);
     }
-
-    // 4. 优雅收尾：关闭视频 stdin + 停音频管道，等待 FFmpeg 写完尾帧退出。
-    drop(stdin);
-    audio_stop.store(true, Ordering::SeqCst);
-    if let Some(handle) = audio_thread {
-        let _ = handle.join();
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("等待 FFmpeg 退出失败：{e}"))?;
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let written_frames = encoder::finish(video, deadline).unwrap_or_default();
+    let stderr_text = encoder::finish(stderr_handle, deadline).unwrap_or_default();
+    let status = result?;
 
     if written_frames == 0 {
         return Err("no video frames captured".to_string());
@@ -872,8 +914,9 @@ mod cli_recording {
     };
     use std::{
         ffi::c_void,
+        io::Read,
         panic::{AssertUnwindSafe, catch_unwind},
-        process::{ChildStdin, Stdio},
+        process::{Child, ChildStdin, Stdio},
         thread::JoinHandle,
     };
     use windows::Win32::{
@@ -1829,10 +1872,10 @@ pub(crate) fn run_cli_recording(_request: &CliRecordRequest) -> Result<PathBuf, 
 #[cfg(target_os = "windows")]
 mod wasapi_audio {
     use super::*;
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+            Foundation::{ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE},
             Media::Audio::{
                 AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                 Endpoints::IAudioEndpointVolume, IAudioCaptureClient, IAudioClient,
@@ -1855,11 +1898,8 @@ mod wasapi_audio {
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    pub struct RawPipeHandle(pub HANDLE);
-    unsafe impl Send for RawPipeHandle {}
-
     /// 在启动 FFmpeg 前预先创建命名管道，消除连接竞态。
-    pub fn create_audio_pipe() -> Option<(String, RawPipeHandle)> {
+    pub fn create_audio_pipe() -> Option<(String, std::fs::File)> {
         let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(r"\\.\pipe\rivix-audio-{}-{seq}", std::process::id());
         let wname = HSTRING::from(&name);
@@ -1878,7 +1918,20 @@ mod wasapi_audio {
         if handle == INVALID_HANDLE_VALUE {
             return None;
         }
-        Some((name, RawPipeHandle(handle)))
+        Some((name, unsafe { std::fs::File::from_raw_handle(handle.0) }))
+    }
+
+    #[test]
+    fn stopping_without_pipe_client_releases_audio_worker() {
+        let (_name, pipe) = create_audio_pipe().expect("test audio pipe");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let audio = std::thread::spawn(move || {
+            serve_audio_pipe(pipe, false, false, &flag, &AtomicBool::new(false));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        assert!(encoder::finish(audio, Instant::now() + Duration::from_secs(2)).is_some());
     }
 
     struct AudioSource {
@@ -2047,26 +2100,24 @@ mod wasapi_audio {
 
     /// 等待 FFmpeg 连上命名管道后持续写入混音后的 48kHz Stereo s16le PCM。
     pub fn serve_audio_pipe(
-        raw: RawPipeHandle,
+        mut pipe_file: std::fs::File,
         system_audio: bool,
         mic_audio: bool,
         stop: &AtomicBool,
         paused: &AtomicBool,
     ) {
-        let handle = raw.0;
-        let connected = unsafe { ConnectNamedPipe(handle, None) };
-        if connected.is_err() {
-            let err = std::io::Error::last_os_error();
-            // ERROR_PIPE_CONNECTED = 535，表示客户端在调用 ConnectNamedPipe 前已就绪。
-            if err.raw_os_error() != Some(535) {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return;
-            }
+        if stop.load(Ordering::Acquire) {
+            return;
         }
-        // 转交 std::fs::File 管理句柄关闭，避免手动 WriteFile。
-        let mut pipe_file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        let handle = HANDLE(pipe_file.as_raw_handle());
+        if let Err(e) = unsafe { ConnectNamedPipe(handle, None) }
+            && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
+        {
+            return;
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
 
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let sys = if system_audio {

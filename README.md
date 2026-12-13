@@ -160,7 +160,10 @@ rivix record -r -1920,100,1280,720 --duration 3 --format gif -o demo.gif
 
 - Rust stable（`edition = "2024"`）
 - Windows：MSVC 工具链（`.cargo/config.toml` 已配置静态 CRT）
+- macOS（实验性，仅源码构建）：安装完整 Xcode（构建时需要 Metal 编译器）。首次截图前请在「系统设置 → 隐私与安全性」授予启动 Rivix 的应用[屏幕录制权限](https://support.apple.com/guide/mac-help/mchld6aa7d23/mac)，随后重启该应用。
 - Linux：`libclang-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libasound2-dev libudev-dev`
+
+macOS 当前以手动框选、PNG 剪贴板图片和无声录屏为目标；框选和取色浮层覆盖当前显示器，不另切系统全屏空间。不提供 Finder 文件粘贴、窗口自动吸附、录屏音频或录屏悬浮窗排除。录屏需单独提供可用的 FFmpeg。编译通过不代表已在实体 Mac 上验证。
 
 ```bash
 cargo build --release            # 正式构建（opt-level=3 + thin LTO + strip）

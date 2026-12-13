@@ -85,6 +85,99 @@ pub fn set_always_on_top(window: &rgpui::Window) {
 #[cfg(not(target_os = "windows"))]
 pub fn set_always_on_top(_window: &rgpui::Window) {}
 
+/// On macOS, native Fullscreen means a new Space and an animation. A capture
+/// surface instead needs a borderless, display-sized overlay on the current Space.
+pub(crate) fn screenshot_overlay_bounds(
+    bounds: rgpui::Bounds<rgpui::Pixels>,
+) -> rgpui::WindowBounds {
+    if cfg!(target_os = "macos") {
+        rgpui::WindowBounds::Windowed(rgpui::Bounds {
+            origin: rgpui::Point::default(),
+            size: bounds.size,
+        })
+    } else {
+        rgpui::WindowBounds::Fullscreen(bounds)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated, unexpected_cfgs)] // Match rgpui-macos's legacy AppKit bridge.
+pub(crate) fn prepare_screenshot_overlay(
+    window: &rgpui::Window,
+    display_id: Option<rgpui::DisplayId>,
+) {
+    use cocoa::{
+        appkit::{NSMainMenuWindowLevel, NSScreen, NSWindow, NSWindowStyleMask},
+        base::{NO, id, nil},
+        foundation::{NSArray, NSAutoreleasePool, NSDictionary, NSInteger, NSString},
+    };
+    use objc::{msg_send, sel, sel_impl};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(raw) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(raw) = raw.as_raw() else {
+        return;
+    };
+
+    // SAFETY: Called on rgpui's UI thread in the build callback. The borrowed
+    // handle is the live NSView for this panel; all native objects stay local.
+    unsafe {
+        let view: id = raw.ns_view.as_ptr().cast();
+        let native: id = msg_send![view, window];
+        if native == nil {
+            return;
+        }
+        let target = display_id.map(u64::from);
+        let screens = NSScreen::screens(nil);
+        let key = NSString::alloc(nil)
+            .init_str("NSScreenNumber")
+            .autorelease();
+        let mut screen = nil;
+        if let Some(target) = target {
+            for i in 0..NSArray::count(screens) {
+                let candidate = NSArray::objectAtIndex(screens, i);
+                let value =
+                    NSDictionary::objectForKey_(NSScreen::deviceDescription(candidate), key);
+                let number: u64 = msg_send![value, unsignedLongLongValue];
+                if number == target {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+        if screen == nil {
+            screen = native.screen();
+        }
+        if screen == nil {
+            screen = NSScreen::mainScreen(nil);
+        }
+        if screen == nil {
+            return;
+        }
+
+        // Preserve NonactivatingPanel; remove AppKit's titled-window work-area
+        // constraints. The panel subclass remains key-capable (Esc still works).
+        let mut style = native.styleMask();
+        style.remove(
+            NSWindowStyleMask::NSTitledWindowMask
+                | NSWindowStyleMask::NSFullSizeContentViewWindowMask,
+        );
+        native.setStyleMask_(style);
+        native.setHasShadow_(NO);
+        native.setLevel_(native.level().max((NSMainMenuWindowLevel + 1) as NSInteger));
+        native.setFrame_display_(NSScreen::frame(screen), NO);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn prepare_screenshot_overlay(
+    _window: &rgpui::Window,
+    _display_id: Option<rgpui::DisplayId>,
+) {
+}
+
 /// 切换窗口最大化与还原状态（弥补 Windows 后端 `zoom_window()` 只放大不还原的限制）。
 #[cfg(target_os = "windows")]
 pub fn toggle_maximize(window: &rgpui::Window) {

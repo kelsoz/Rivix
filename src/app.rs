@@ -297,6 +297,9 @@ pub struct PreparedCapture {
     pub preview: PreviewImage,
     /// 是否已复制；复制失败保留图片供手动另存。
     pub copied: Result<bool, String>,
+    /// AppKit pasteboard writes run on the UI thread. Keep the worker-encoded bytes.
+    #[cfg(target_os = "macos")]
+    clipboard_png: Option<Vec<u8>>,
 }
 
 /// 后台编码一次 PNG 并写剪贴板，主线程不做磁盘读写、PNG 解码或重试等待。
@@ -308,12 +311,16 @@ pub fn prepare_capture(img: &image::RgbaImage) -> Result<PreparedCapture, String
         timestamped_png_name()
     ));
     std::fs::write(&path, &png).map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "macos"))]
     let copied = if load_auto_copy() {
         export::copy_capture_to_clipboard(&png, img, &path).map(|()| true)
     } else {
         Ok(false)
     };
-    // 先反馈操作成功，再让主线程展示提示；不把 Toast 的渲染时机当成完成时机。
+    #[cfg(target_os = "macos")]
+    let copied = Ok(false);
+    // macOS does not signal completion until the main-thread pasteboard write.
+    #[cfg(not(target_os = "macos"))]
     if copied.is_ok() {
         crate::feedback::completed();
     }
@@ -324,6 +331,8 @@ pub fn prepare_capture(img: &image::RgbaImage) -> Result<PreparedCapture, String
             h: img.height(),
         },
         copied,
+        #[cfg(target_os = "macos")]
+        clipboard_png: load_auto_copy().then_some(png),
     })
 }
 
@@ -359,6 +368,8 @@ fn save_capture_in(
             h: img.height(),
         },
         copied: Ok(false),
+        #[cfg(target_os = "macos")]
+        clipboard_png: None,
     })
 }
 
@@ -401,7 +412,17 @@ pub fn finish_capture(
     capture: PreparedCapture,
 ) -> (PreviewImage, String) {
     let preview = capture.preview;
-    let note = match capture.copied {
+    #[cfg(target_os = "macos")]
+    let copied = match capture.clipboard_png {
+        Some(png) => export::copy_png_to_clipboard(cx, &png).map(|()| {
+            crate::feedback::completed();
+            true
+        }),
+        None => capture.copied,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let copied = capture.copied;
+    let note = match copied {
         Ok(true) => tr("shot.copied"),
         Ok(false) => tr("shot.not_saved"),
         Err(error) => {
@@ -1344,7 +1365,7 @@ impl RivixApp {
                     ),
             )
             // 2. 画面与音频默认开关
-            .child(
+            .when(cfg!(windows), |el| el.child(
                 div()
                     .p_4()
                     .rounded(px(12.0))
@@ -1410,7 +1431,7 @@ impl RivixApp {
                             }
                         },
                     )),
-            )
+            ))
             // 3. 录屏输出说明
             .child(
                 div()

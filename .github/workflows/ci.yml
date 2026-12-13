@@ -14,7 +14,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "compat/**"]
   pull_request:
   workflow_dispatch:
 
@@ -150,3 +150,27 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: otool -L target/release/rivix
+
+  macos-compat:
+    name: macOS Apple Silicon (experimental)
+    if: startsWith(github.ref, 'refs/heads/compat/')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Locate Apple build tools
+        run: |
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+          clang_lib="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          if test -f "$clang_lib/libclang.dylib"; then
+            echo "LIBCLANG_PATH=$clang_lib" >> "$GITHUB_ENV"
+          fi
+      - name: Check macOS code and tests
+        run: cargo check --locked --bins --tests
+      - name: Run unit tests without screen capture
+        run: cargo test --locked --bins

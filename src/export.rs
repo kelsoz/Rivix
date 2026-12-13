@@ -272,8 +272,8 @@ pub fn copy_image_and_file_to_clipboard(_png: &[u8], _path: &Path) -> Result<(),
     Err(tr("export.unsupported"))
 }
 
-/// 非 Windows 复用既有格式复制与回退行为。
-#[cfg(not(target_os = "windows"))]
+/// Other platforms don't have a native image-plus-file clipboard route.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn copy_capture_to_clipboard(png: &[u8], _img: &RgbaImage, path: &Path) -> Result<(), String> {
     copy_image_and_file_to_clipboard(png, path)
 }

@@ -99,13 +99,18 @@ windows = { version = "0.62", features = [
 ] }
 # CLI 窗口匹配需要 PID、进程名与完整 HWND；该 crate 已随 scap-rs 安装，不引入新包。
 windows-capture = "2.0"
-# 取原生窗口句柄（HWND）：rgpui 的 `Window` 只通过 raw-window-handle 标准 trait
-# 暴露原生句柄，保存提示胶囊要用它把自己排除出抓屏（SetWindowDisplayAffinity）。
-# rgpui 本身已经依赖同一版本（0.6.x），不新增任何下载体积。
+
+
+
+[target.'cfg(target_os = "windows")'.dependencies.raw-window-handle]
+version = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Only for preparing an AppKit capture panel; already used by rgpui's Mac backend.
+cocoa = "0.27"
+objc = "0.2"
 raw-window-handle = "0.6"
 
-
-
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 # Windows exe 图标嵌入（任务栏 / 资源管理器显示应用 logo），仅 build.rs 使用。
 embed-resource = "3"

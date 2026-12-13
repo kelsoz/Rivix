@@ -11,6 +11,8 @@
 #[path = "../vendor/scap-rs/src/capturer/engine/win/hdr.rs"]
 mod hdr_conversion;
 
+pub(crate) mod first_frames;
+
 use std::{
     rc::Rc,
     sync::{
@@ -112,7 +114,9 @@ pub fn begin_capture(
 
     cx.spawn_in(window, async move |this, cx| {
         // 首帧捕获失败已在内部回状态，这里只处理成功后的分流。
-        let Some(frames) = capture_displays(&this, cx, displays, primary_id).await else {
+        let Some(frames) =
+            capture_displays(&this, cx, displays, primary_id, mode != CaptureMode::Full).await
+        else {
             return;
         };
         if mode == CaptureMode::Full {
@@ -189,7 +193,7 @@ pub fn begin_picker(state: &mut RivixApp, window: &mut Window, cx: &mut Context<
 
     cap_log("取色任务启动，等待屏幕源列表");
     cx.spawn_in(window, async move |this, cx| {
-        let Some(frames) = capture_displays(&this, cx, displays, primary_id).await else {
+        let Some(frames) = capture_displays(&this, cx, displays, primary_id, true).await else {
             return;
         };
         let updated = this
@@ -230,9 +234,14 @@ async fn capture_displays(
     cx: &mut AsyncWindowContext,
     displays: Vec<(Option<DisplayId>, Bounds<Pixels>)>,
     primary_id: Option<DisplayId>,
+    interactive: bool,
 ) -> Option<Vec<CapturedFrame>> {
     // 捕获源枚举是异步 oneshot：AsyncWindowContext 没有 App 的屏幕源接口，
-    // 经窗口更新借 App 拿到接收端，再挂后台任务等待。
+    // 枚举、启动所有流、等待首帧共用一个五秒预算。
+    let mut deadline = std::pin::pin!(
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(5))
+    );
     let sources_rx = match cx.update(|_, cx| cx.screen_capture_sources()) {
         Ok(rx) => rx,
         Err(_) => {
@@ -243,8 +252,19 @@ async fn capture_displays(
             return None;
         }
     };
-    // 等待系统返回可捕获的屏幕 / 窗口列表。
-    let sources: Vec<Rc<dyn ScreenCaptureSource>> = match sources_rx.await {
+    let Some(sources_result) = first_frames::collect_until([sources_rx], deadline.as_mut())
+        .await
+        .pop()
+        .flatten()
+    else {
+        cap_log("等待系统屏幕源列表超时");
+        let _ = this.update(cx, |state, cx| {
+            state.capturing = false;
+            state.set_status(&tr("cap.timeout"), cx);
+        });
+        return None;
+    };
+    let sources: Vec<Rc<dyn ScreenCaptureSource>> = match sources_result {
         Ok(Ok(sources)) if !sources.is_empty() => sources,
         other => {
             cap_log(&format!(
@@ -270,11 +290,25 @@ async fn capture_displays(
         return None;
     }
 
-    // 逐屏取首帧：某块屏失败不拖累其余屏，至少拿到一帧就能继续。
+    // Rc 捕获源和流留在前台；只并发等待，不把平台句柄送到工作线程。
+    let foreground = cx.foreground_executor().clone();
+    let jobs = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| capture_target(target, index, &foreground));
+    let background = cx.background_executor().clone();
+    // Region/picker can keep working on a healthy screen. Give other screens
+    // a short chance to join without making an interactive overlay wait 5 s.
+    // Full-desktop export still uses the entire common budget for every screen.
+    let results = first_frames::collect_with_grace(jobs, deadline.as_mut(), |result| {
+        (interactive && result.is_ok())
+            .then(|| background.timer(std::time::Duration::from_millis(300)))
+    })
+    .await;
     let mut frames = Vec::with_capacity(targets.len());
     let mut failures: Vec<CaptureFailure> = Vec::new();
-    for (index, target) in targets.iter().enumerate() {
-        match capture_target(target, index, cx).await {
+    for (index, result) in results.into_iter().enumerate() {
+        match result.unwrap_or(Err(CaptureFailure::Timeout)) {
             Ok(frame) => {
                 cap_log(&format!(
                     "屏幕 {index} 首帧就绪：{}x{}",
@@ -312,9 +346,9 @@ async fn capture_displays(
 async fn capture_target(
     target: &CaptureTarget,
     index: usize,
-    cx: &mut AsyncWindowContext,
+    foreground: &rgpui::ForegroundExecutor,
 ) -> Result<CapturedFrame, CaptureFailure> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (deliver, receive) = first_frames::first_frame();
     let received = Arc::new(AtomicBool::new(false));
     let flag = received.clone();
     let callback = Box::new(move |frame: rgpui::ScreenCaptureFrame| {
@@ -326,21 +360,15 @@ async fn capture_target(
                 return;
             }
             let render = render_frame(&rgba);
-            let _ = tx.try_send((rgba, render));
+            deliver((rgba, render));
         }
     });
-    let foreground = cx.foreground_executor().clone();
-    let stream = match target.source.stream(&foreground, callback).await {
+    let stream = match target.source.stream(foreground, callback).await {
         Ok(Ok(stream)) => stream,
         _ => return Err(CaptureFailure::StreamStart),
     };
-    // 等待真实首帧通知，消除原来 50ms 轮询的额外等待，同时保留五秒超时。
-    let result = cx
-        .background_executor()
-        .spawn(async move { rx.recv_timeout(std::time::Duration::from_secs(5)) })
-        .await;
+    let (rgba, frame_image) = receive.await;
     drop(stream);
-    let (rgba, frame_image) = result.map_err(|_| CaptureFailure::Timeout)?;
     cap_log(&format!("屏 {index} 内存首帧就绪"));
     Ok(CapturedFrame {
         img_w: rgba.width(),

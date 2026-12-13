@@ -15,8 +15,8 @@ use std::{
 use rgpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Entity, FocusHandle,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Render, RenderImage, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, img, prelude::*, px, rgb, rgba,
+    Render, RenderImage, Window, WindowBackgroundAppearance, WindowKind, WindowOptions, div, img,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::{
@@ -190,17 +190,19 @@ fn open_overlay(
             // 注意：必须用 Fullscreen 而不是 Windowed——Windowed + Overlay
             // 在 Windows 下 placement 不生效，窗口保持 0x0 不可见。
             titlebar: None,
-            window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+            window_bounds: Some(crate::window::screenshot_overlay_bounds(display_bounds)),
             // 指定目标显示器：Windows 的 Fullscreen 会铺到该显示器的物理边界，
             // 不指定时永远落在主屏，副屏就没有浮层可选。
             display_id,
             window_background: WindowBackgroundAppearance::Opaque,
             kind: WindowKind::Overlay,
             focus: true,
-            show: true,
+            // On macOS, reveal after positioning the native panel.
+            show: !cfg!(target_os = "macos"),
             ..Default::default()
         },
         move |window, cx| {
+            crate::window::prepare_screenshot_overlay(window, display_id);
             // 长截图推流可能早于浮层销毁一帧，先排除自身，避免把遮罩拼进结果。
             if long {
                 crate::window::exclude_from_capture(window);
@@ -1090,37 +1092,38 @@ impl SelectView {
                     .child(format!("{} fps", prep.fps)),
             );
 
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .when(!self.long_capture, |el| {
-                el.child(
-                    div()
-                        .id("rec-cursor-btn")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(rgb(if prep.show_cursor { p.selected } else { p.card }))
-                        .text_color(rgb(if prep.show_cursor {
-                            p.selected_text
-                        } else {
-                            p.muted
-                        }))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(ref mut pr) = this.recording_prep {
-                                pr.show_cursor = !pr.show_cursor;
-                                cx.notify();
-                            }
-                        }))
-                        .child(tr("rec.cursor")),
-                )
-            });
-        if !self.long_capture && prep.format == record::RecordFormat::Mp4 {
+        let mut actions =
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(cfg!(windows) && !self.long_capture, |el| {
+                    el.child(
+                        div()
+                            .id("rec-cursor-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(rgb(if prep.show_cursor { p.selected } else { p.card }))
+                            .text_color(rgb(if prep.show_cursor {
+                                p.selected_text
+                            } else {
+                                p.muted
+                            }))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut pr) = this.recording_prep {
+                                    pr.show_cursor = !pr.show_cursor;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(tr("rec.cursor")),
+                    )
+                });
+        if cfg!(windows) && !self.long_capture && prep.format == record::RecordFormat::Mp4 {
             actions = actions
                 .child(
                     div()
