@@ -430,6 +430,11 @@ impl SelectView {
         norm_rect(self.anchor?, self.current?, self.view_w, self.view_h)
     }
 
+    /// 分支命令优先使用有效拖框，否则复用缓存的悬停窗口矩形。
+    fn command_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        branch_rect(self.sel_rect(), self.hover.as_ref().map(|(rect, _)| *rect))
+    }
+
     /// 视图逻辑像素 → 图片物理像素的缩放比。
     fn scale(&self) -> (f32, f32) {
         (
@@ -440,7 +445,7 @@ impl SelectView {
 
     /// 当前选区完整包含的首个二维码；物理坐标对应原始冻结图，兼容混合 DPI。
     fn selected_qr(&self) -> Option<&qr::QrCode> {
-        let (x, y, w, h) = self.sel_rect()?;
+        let (x, y, w, h) = self.command_rect()?;
         let (sx, sy) = self.scale();
         self.qr_codes
             .iter()
@@ -633,14 +638,11 @@ impl SelectView {
             return;
         }
         let (sx, sy) = self.scale();
-        let initial_rect = self
-            .sel_rect()
-            .or_else(|| self.hover.as_ref().map(|(r, _)| *r))
-            .unwrap_or_else(|| {
-                let lw = (1280.0 / sx.max(0.1)).min(self.view_w * 0.8);
-                let lh = (720.0 / sy.max(0.1)).min(self.view_h * 0.8);
-                ((self.view_w - lw) * 0.5, (self.view_h - lh) * 0.5, lw, lh)
-            });
+        let initial_rect = self.command_rect().unwrap_or_else(|| {
+            let lw = (1280.0 / sx.max(0.1)).min(self.view_w * 0.8);
+            let lh = (720.0 / sy.max(0.1)).min(self.view_h * 0.8);
+            ((self.view_w - lw) * 0.5, (self.view_h - lh) * 0.5, lw, lh)
+        });
         // 消费截图拖拽态，松开鼠标后不再走截图提交。
         self.anchor = None;
         self.current = None;
@@ -1555,6 +1557,15 @@ fn translate_selection(
     ((a.0 + dx, a.1 + dy), (b.0 + dx, b.1 + dy))
 }
 
+/// 分支选区统一规则：手动拖框优先，无有效拖框时采用已识别窗口。
+fn branch_rect(
+    selection: Option<(f32, f32, f32, f32)>,
+    hovered: Option<(f32, f32, f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    let valid = |rect: &(f32, f32, f32, f32)| rect.2 >= 5.0 && rect.3 >= 5.0;
+    selection.filter(valid).or_else(|| hovered.filter(valid))
+}
+
 /// 框选内的单键命令，不吞掉用户的 Ctrl/Alt/系统键组合。
 fn plain_key(key: &rgpui::Keystroke, name: &str) -> bool {
     key.key.eq_ignore_ascii_case(name)
@@ -1563,8 +1574,8 @@ fn plain_key(key: &rgpui::Keystroke, name: &str) -> bool {
         && !key.modifiers.platform
 }
 
-/// 只有拖出有效选区时按 T 才识别；组合快捷键和未拖拽状态不触发。
-fn ocr_drag_rect(
+/// T 只识别有效命令选区；拖框和悬停窗口均可，组合快捷键不触发。
+fn ocr_command_rect(
     key: &rgpui::Keystroke,
     rect: Option<(f32, f32, f32, f32)>,
 ) -> Option<(f32, f32, f32, f32)> {
@@ -1619,11 +1630,28 @@ impl Render for SelectView {
             }))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.session.is_finished() {
+                    return;
+                }
+                // 键盘输入仅由聚焦的截图浮层处理，不安装全局字母键监听。
+                // 按键时同步光标，避免刚唤起后未移动鼠标导致 C/V 没有目标；窗口命中复用冻结快照。
+                let pointer = window.mouse_position();
+                let pointer = (pointer.x.as_f32(), pointer.y.as_f32());
+                this.pointer = Some(pointer);
+                if this.anchor.is_none() && this.recording_prep.is_none() {
+                    this.update_hover(pointer, cx);
+                }
                 this.sync_long_mode();
+                if plain_key(&ev.keystroke, &ev.keystroke.key)
+                    && matches!(
+                        ev.keystroke.key.as_str(),
+                        "c" | "v" | "l" | "b" | "f" | "p" | "s" | "t" | "q" | "space" | "escape"
+                    )
+                {
+                    cx.stop_propagation();
+                }
                 if ev.keystroke.key.as_str() == "escape" {
                     this.cancel(window, cx);
-                } else if this.recording_prep.is_none() && this.anchor.is_none() {
-                    // 框选功能键统一要求左键仍按住；尚未拖框时只允许 Esc 取消。
                 } else if this.long_capture && this.recording_prep.is_none() {
                     // 长截图选区阶段只保留平移与全屏框选，其余截图动作继续走普通收尾会截错模式。
                     if ev.keystroke.key.as_str() == "space" {
@@ -1634,8 +1662,8 @@ impl Render for SelectView {
                         this.finish(window, cx, (0.0, 0.0, this.view_w, this.view_h));
                     }
                 } else if this.recording_prep.is_none() && plain_key(&ev.keystroke, "l") {
-                    // L 只由当前拖框浮层接收，不注册全局热键。
-                    if let Some(rect) = this.sel_rect() {
+                    // L 只由当前截图浮层接收，使用拖框或悬停窗口进入准备态。
+                    if let Some(rect) = this.command_rect() {
                         this.enter_long_prep(rect, cx);
                         cx.refresh_windows();
                     }
@@ -1660,10 +1688,7 @@ impl Render for SelectView {
                     this.finish(window, cx, (0.0, 0.0, this.view_w, this.view_h));
                 } else if plain_key(&ev.keystroke, "b") {
                     // 按 B（Brush）选定当前区域或悬停窗口，直接打开标注编辑界面。
-                    if let Some(rect) = this
-                        .sel_rect()
-                        .or_else(|| this.hover.as_ref().map(|(r, _)| *r))
-                    {
+                    if let Some(rect) = this.command_rect() {
                         this.anchor = None;
                         this.current = None;
                         this.finish_to_editor(window, cx, rect);
@@ -1675,16 +1700,16 @@ impl Render for SelectView {
                 } else if plain_key(&ev.keystroke, "v") {
                     this.enter_recording_prep(cx);
                 } else if plain_key(&ev.keystroke, "p") {
-                    if let Some(rect) = this.sel_rect() {
+                    if let Some(rect) = this.command_rect() {
                         this.pin_selection(rect, window, cx);
                     }
                 } else if plain_key(&ev.keystroke, "s") {
-                    if let Some(rect) = this.sel_rect() {
+                    if let Some(rect) = this.command_rect() {
                         this.anchor = None;
                         this.current = None;
                         this.finish_selection(window, cx, rect, true, false);
                     }
-                } else if let Some(rect) = ocr_drag_rect(&ev.keystroke, this.sel_rect()) {
+                } else if let Some(rect) = ocr_command_rect(&ev.keystroke, this.command_rect()) {
                     this.recognize_selection(rect, window, cx);
                 }
             }))
@@ -1932,6 +1957,18 @@ mod tests {
 
     use super::*;
 
+    /// 分支选区不依赖鼠标按住，且有效拖框始终优先于悬停窗口。
+    #[test]
+    fn command_region_prefers_drag_then_hover() {
+        let hovered = Some((10.0, 20.0, 300.0, 200.0));
+        let dragged = Some((40.0, 50.0, 100.0, 80.0));
+        assert_eq!(branch_rect(None, hovered), hovered);
+        assert_eq!(branch_rect(dragged, hovered), dragged);
+        assert_eq!(branch_rect(Some((0.0, 0.0, 1.0, 1.0)), hovered), hovered);
+        assert_eq!(branch_rect(None, None), None);
+        assert_eq!(branch_rect(None, Some((0.0, 0.0, 0.0, 50.0))), None);
+    }
+
     /// 全局 L 只切换当前会话，已结束的浮层不能再次接收请求。
     #[test]
     fn long_request_only_affects_active_overlay() {
@@ -1981,12 +2018,12 @@ mod tests {
     fn drag_t_trigger() {
         let rect = Some((10.0, 20.0, 100.0, 30.0));
         let key = rgpui::Keystroke::parse("t").unwrap();
-        assert_eq!(ocr_drag_rect(&key, rect), rect);
-        assert_eq!(ocr_drag_rect(&key, None), None);
-        assert_eq!(ocr_drag_rect(&key, Some((0.0, 0.0, 2.0, 10.0))), None);
+        assert_eq!(ocr_command_rect(&key, rect), rect);
+        assert_eq!(ocr_command_rect(&key, None), None);
+        assert_eq!(ocr_command_rect(&key, Some((0.0, 0.0, 2.0, 10.0))), None);
         for value in ["ctrl-t", "alt-t", "r"] {
             assert_eq!(
-                ocr_drag_rect(&rgpui::Keystroke::parse(value).unwrap(), rect),
+                ocr_command_rect(&rgpui::Keystroke::parse(value).unwrap(), rect),
                 None
             );
         }
