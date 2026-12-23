@@ -77,6 +77,13 @@ strip = true
 # 与 Registry（设置页开机启动项读写 HKCU\...\Run）。
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+  "Win32_System_WinRT",
+  "Win32_System_JobObjects",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
@@ -99,6 +106,8 @@ windows = { version = "0.62", features = [
 ] }
 # CLI 窗口匹配需要 PID、进程名与完整 HWND；该 crate 已随 scap-rs 安装，不引入新包。
 windows-capture = "2.0"
+# 仅复用用户已安装的微信 OCR；固定已实测的开源 Rust IPC 包装版本，不分发腾讯组件。
+wechat-ocr-core = { git = "https://github.com/MapleREHub/wechat_ocr_sdk.git", rev = "146d838ba045aba82451a187a0fb459cc784d086" }
 
 
 

@@ -1,4 +1,4 @@
-//! OCR 模块：后台调用独立 RapidOCR 3.10 CUDA 管道接口，直接返回可复制文本。
+//! OCR 模块：微信按需识别、Windows 原生、RapidOCR CUDA 和外部 API，直接返回可复制文本。
 
 use image::RgbaImage;
 use std::{
@@ -25,21 +25,48 @@ fn worker_path() -> PathBuf {
     PathBuf::from(OCR_ROOT).join("rapidocr_worker.py")
 }
 
-/// 当前是否配置为外部 HTTP OCR API 模式。
-pub fn is_api_mode() -> bool {
-    let cfg = crate::config::load().ocr;
-    cfg.mode.eq_ignore_ascii_case("api")
-        && cfg.api_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+/// 规范化旧配置与平台相关模式，保留明确的用户选择。
+pub fn normalize_mode(mode: &str) -> &'static str {
+    match mode {
+        "api" => "api",
+        "rapid" => "rapid",
+        "wechat" if cfg!(windows) => "wechat",
+        "native" if cfg!(windows) => "native",
+        _ if cfg!(windows) => "wechat",
+        _ => "rapid",
+    }
 }
 
-/// 仅检查外部依赖位置或 API 地址；实际 CUDA 后端由接口在识别时严格核验。
-pub fn models_available() -> bool {
-    if is_api_mode() {
-        return true;
-    }
+/// RapidOCR 依赖检查，与外部 worker 的 CUDA 路径保持一致。
+fn rapid_available() -> bool {
     python_path().is_file()
         && worker_path().is_file()
-        && std::path::Path::new(CUDA_DLL_DIR).is_dir()
+        && (std::env::var_os("CUDA12_RUNTIME_DIR").is_some_and(|p| PathBuf::from(p).is_dir())
+            || std::path::Path::new("F:/DevTools/CUDA/12.8-cudnn9.10/bin").is_dir()
+            || std::path::Path::new(CUDA_DLL_DIR).is_dir())
+}
+
+/// 检查当前所选引擎是否已具备本地依赖。
+pub fn models_available() -> bool {
+    let cfg = crate::config::load().ocr;
+    match normalize_mode(&cfg.mode) {
+        "api" => cfg.api_url.as_deref().is_some_and(|u| !u.trim().is_empty()),
+        #[cfg(windows)]
+        "wechat" => windows_backend::wechat_plugin().is_some(),
+        #[cfg(windows)]
+        "native" => windows_backend::native_available(),
+        _ => rapid_available(),
+    }
+}
+
+#[cfg(windows)]
+#[path = "ocr_windows.rs"]
+mod windows_backend;
+
+/// 内部 OCR 入口：隔离微信 IPC 生命周期；诊断入口用于本机测试。
+#[cfg(windows)]
+pub fn dispatch_internal_ocr() -> Option<i32> {
+    windows_backend::dispatch()
 }
 
 /// 按需启动的子进程缓存；使用独立 CUDA OCR 环境，空闲 180 秒由子进程退出。
@@ -138,27 +165,48 @@ impl Worker {
     }
 }
 
-/// 后台识别：若配置为外部 API 则走 HTTP POST；否则走本机 RapidOCR 3.10 CUDA 原始像素管道。
+/// 后台识别，读取当前配置；不自动把截图发送到外部服务。
 pub fn recognize_image(image: &RgbaImage) -> anyhow::Result<String> {
     let cfg = crate::config::load().ocr;
-    if cfg.mode.eq_ignore_ascii_case("api")
-        && let Some(url) = cfg
-            .api_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-    {
-        return recognize_via_api(image, url);
-    }
-    anyhow::ensure!(
-        python_path().is_file()
-            && worker_path().is_file()
-            && std::path::Path::new(CUDA_DLL_DIR).is_dir(),
-        "RapidOCR CUDA 依赖缺失，请检查独立项目的 GPU Python、rapidocr_worker.py 和 CUDA DLL 目录"
-    );
+    recognize_for_mode(image, normalize_mode(&cfg.mode), cfg.api_url.as_deref())
+}
+
+fn recognize_for_mode(
+    image: &RgbaImage,
+    mode: &str,
+    api_url: Option<&str>,
+) -> anyhow::Result<String> {
     anyhow::ensure!(
         image.width() > 0 && image.height() > 0 && image.as_raw().len() <= 256 * 1024 * 1024 - 8,
         "OCR 图片尺寸无效或过大"
+    );
+    match mode {
+        "api" => recognize_via_api(
+            image,
+            api_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("请先设置 OCR API 地址"))?,
+        ),
+        #[cfg(windows)]
+        "wechat" => {
+            if windows_backend::wechat_plugin().is_some() {
+                windows_backend::recognize_wechat(image)
+            } else {
+                windows_backend::recognize_native(image)
+            }
+        }
+        #[cfg(windows)]
+        "native" => windows_backend::recognize_native(image),
+        _ => recognize_rapid(image),
+    }
+}
+
+/// 高频 CUDA 保留原按需模型缓存；空闲退出逻辑沿用原 worker。
+fn recognize_rapid(image: &RgbaImage) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        rapid_available(),
+        "RapidOCR CUDA 依赖缺失，请检查独立项目的 GPU Python、rapidocr_worker.py 和 CUDA DLL 目录"
     );
     let mut slot = WORKER
         .get_or_init(|| Mutex::new(None))
@@ -285,15 +333,15 @@ mod tests {
     #[test]
     #[ignore = "需要本机独立 RapidOCR CUDA 环境"]
     fn cuda_worker_real_roundtrip() {
-        assert!(super::models_available());
+        assert!(super::rapid_available());
         let sample = image::open(std::path::Path::new(super::OCR_ROOT).join("samples/small.png"))
             .unwrap()
             .into_rgba8();
         let blank = image::RgbaImage::from_pixel(300, 100, image::Rgba([255, 255, 255, 255]));
-        assert!(super::recognize_image(&image::RgbaImage::new(0, 0)).is_err());
+        assert!(super::recognize_for_mode(&image::RgbaImage::new(0, 0), "rapid", None).is_err());
         for (index, image) in [&sample, &sample, &sample, &blank].into_iter().enumerate() {
             let started = std::time::Instant::now();
-            let text = super::recognize_image(image).unwrap();
+            let text = super::recognize_for_mode(image, "rapid", None).unwrap();
             eprintln!(
                 "CUDA request {}: {:.2}ms",
                 index + 1,
@@ -313,7 +361,11 @@ mod tests {
             worker.child.kill().unwrap();
             worker.child.wait().unwrap();
         }
-        assert!(super::recognize_image(&sample).unwrap().contains("12345"));
+        assert!(
+            super::recognize_for_mode(&sample, "rapid", None)
+                .unwrap()
+                .contains("12345")
+        );
         // 释放缓存并触发 Drop，测试完成不保留 CUDA 子进程和模型。
         super::shutdown();
         super::shutdown();

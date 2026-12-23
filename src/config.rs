@@ -92,7 +92,7 @@ pub struct OcrFiles {
 impl Default for OcrFiles {
     fn default() -> Self {
         Self {
-            mode: "local".to_string(),
+            mode: if cfg!(windows) { "wechat" } else { "rapid" }.to_string(),
             api_url: None,
             det: None,
             rec: None,
@@ -213,7 +213,13 @@ fn load_or_recover(path: &Path) -> AppConfig {
         return AppConfig::default();
     };
     match serde_json::from_str::<AppConfig>(&text) {
-        Ok(cfg) => cfg,
+        Ok(mut cfg) => {
+            // 旧版本的 local 是唯一默认项；升级后采用新默认，显式 API 选择不变。
+            if cfg.ocr.mode.eq_ignore_ascii_case("local") {
+                cfg.ocr.mode = OcrFiles::default().mode;
+            }
+            cfg
+        }
         Err(_) => {
             // 备份而不是直接覆盖：用户手改出错时还能找回内容。
             let _ = fs::rename(path, path.with_file_name(CONFIG_BACKUP_FILE));

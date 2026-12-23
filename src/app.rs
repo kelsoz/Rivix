@@ -598,11 +598,7 @@ impl RivixApp {
             recents: Vec::new(),
             autostart: autostart::is_enabled(),
             record_cfg: cfg.record,
-            ocr_mode: if cfg.ocr.mode.eq_ignore_ascii_case("api") {
-                "api".to_string()
-            } else {
-                "local".to_string()
-            },
+            ocr_mode: ocr::normalize_mode(&cfg.ocr.mode).to_string(),
             checking_update: false,
             latest_release_url: None,
         }
@@ -800,10 +796,19 @@ impl RivixApp {
                 Some(api_url)
             };
         });
-        let msg = if self.ocr_mode == "api" {
-            "已切换至外部 OCR API"
-        } else {
-            "已切换至本机 RapidOCR 管道"
+        // 切走高频 RapidOCR 时主动回收缓存，不必再等三分钟。
+        if self.ocr_mode != "rapid" {
+            cx.background_executor()
+                .spawn(async {
+                    ocr::shutdown();
+                })
+                .detach();
+        }
+        let msg = match self.ocr_mode.as_str() {
+            "wechat" => "已切换至微信 OCR",
+            "native" => "已切换至 Windows 原生 OCR",
+            "rapid" => "已切换至 RapidOCR CUDA",
+            _ => "已切换至外部 OCR API",
         };
         self.set_status(msg, cx);
     }
@@ -1510,7 +1515,7 @@ impl RivixApp {
                                             .child("识别后端模式"),
                                     )
                                     .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                        "保留本机 RapidOCR CUDA 管道调用；也支持切换外部 HTTP API",
+                                        "微信按需识别 · 系统极速识别 · RapidOCR 高频识别",
                                     )),
                             )
                             .child(
@@ -1522,12 +1527,13 @@ impl RivixApp {
                                     .bg(rgb(p.background))
                                     .border_1()
                                     .border_color(rgb(p.border))
-                                    .child(
-                                        seg_chip("ocr-mode-local", "本机 RapidOCR", !is_api, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_ocr_settings("local", cx);
-                                            })),
-                                    )
+                                    .when(cfg!(windows), |row| row
+                                        .child(seg_chip("ocr-mode-wechat", "微信", self.ocr_mode == "wechat", p)
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_ocr_settings("wechat", cx))))
+                                        .child(seg_chip("ocr-mode-native", "系统", self.ocr_mode == "native", p)
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_ocr_settings("native", cx)))))
+                                    .child(seg_chip("ocr-mode-rapid", "RapidOCR", self.ocr_mode == "rapid", p)
+                                        .on_click(cx.listener(|this, _, _, cx| this.save_ocr_settings("rapid", cx))))
                                     .child(
                                         seg_chip("ocr-mode-api", "外部 HTTP API", is_api, p)
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1536,6 +1542,12 @@ impl RivixApp {
                                     ),
                             ),
                     )
+                    .when(self.ocr_mode == "wechat", |card| card.child(
+                        div().text_xs().text_color(rgb(p.muted)).child(
+                            if ocr_ready { "复用本机微信 4.x，识别结束即退出，不占用常驻显存。" }
+                            else { "未找到微信 OCR 插件；将使用系统 OCR。可在微信中提取一次图片文字以下载插件。" }
+                        )
+                    ))
                     .when(is_api, |card| {
                         card.child(
                             div()

@@ -39,6 +39,11 @@ actions!(inspector, [ToggleInspector]);
 
 /// 程序入口：带截图参数走命令行（截图后退出），无参数进图形界面。
 fn main() {
+    // OCR 子进程必须在 UI 初始化和单例守卫之前分发。
+    #[cfg(windows)]
+    if let Some(code) = ocr::dispatch_internal_ocr() {
+        std::process::exit(code);
+    }
     // CLI 早分发：不进 rgpui 事件循环，也不受单例守卫限制（允许与托盘进程并存）。
     if cli::is_cli_invocation() {
         std::process::exit(cli::run_cli());
