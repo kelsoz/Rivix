@@ -1001,6 +1001,27 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
                 "Mic"
             }
         }
+        "rec.data" => {
+            if zh {
+                "数据"
+            } else {
+                "Data"
+            }
+        }
+        "rec.data_saved" => {
+            if zh {
+                "录屏及交互数据已保存"
+            } else {
+                "Recording and input data saved"
+            }
+        }
+        "rec.data_failed" => {
+            if zh {
+                "录屏已保存，交互数据写入失败：{msg}"
+            } else {
+                "Recording saved; input data failed: {msg}"
+            }
+        }
         "rec.cursor" => {
             if zh {
                 "鼠标"

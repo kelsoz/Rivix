@@ -13,10 +13,10 @@ use std::{
 };
 
 use rgpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Entity, FocusHandle,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Render, RenderImage, Window, WindowBackgroundAppearance, WindowKind, WindowOptions, div, img,
-    prelude::*, px, rgb, rgba,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, CursorStyle, Div, Entity,
+    FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, RenderImage, Stateful, Window, WindowBackgroundAppearance,
+    WindowKind, WindowOptions, div, img, prelude::*, px, rgb, rgba,
 };
 
 use crate::{
@@ -348,7 +348,73 @@ struct RecordPrepState {
     system_audio: bool,
     mic_audio: bool,
     show_cursor: bool,
+    // 数据模式必须每次启动录屏时主动选择，不写入用户偏好。
+    capture_data: bool,
     drag: Option<RecDragState>,
+}
+
+/// 准备面板元素和其真实外宽绑定，避免新按钮遗漏在布局尺寸计算之外。
+struct PrepBarItem {
+    width: f32,
+    element: AnyElement,
+}
+
+fn prep_row_width(items: &[PrepBarItem], gap: f32) -> f32 {
+    items.iter().map(|item| item.width).sum::<f32>() + items.len().saturating_sub(1) as f32 * gap
+}
+
+fn prep_row(items: Vec<PrepBarItem>, gap: f32, height: f32) -> Div {
+    div()
+        .h(px(height))
+        .flex()
+        .items_center()
+        .gap(px(gap))
+        .children(items.into_iter().map(|item| item.element))
+}
+
+// 纯布局策略：按真实宽度分行，保证每行不超出可用宽度。
+fn prep_line_counts(widths: impl IntoIterator<Item = f32>, width: f32, gap: f32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let mut count = 0;
+    let mut used = 0.0;
+    for item in widths {
+        if count > 0 && used + gap + item > width {
+            rows.push(count);
+            count = 0;
+            used = 0.0;
+        }
+        if count > 0 {
+            used += gap;
+        }
+        used += item;
+        count += 1;
+    }
+    if count > 0 {
+        rows.push(count);
+    }
+    rows
+}
+
+fn prep_panel_width(
+    presets: f32,
+    details: f32,
+    actions: f32,
+    gap: f32,
+    padding: f32,
+    viewport: f32,
+) -> f32 {
+    (presets.max(details + gap * 2.0 + actions) + padding)
+        .ceil()
+        .min((viewport - 16.0).max(1.0))
+}
+
+fn pack_prep_rows(items: Vec<PrepBarItem>, width: f32, gap: f32, height: f32) -> Vec<AnyElement> {
+    let counts = prep_line_counts(items.iter().map(|item| item.width), width, gap);
+    let mut items = items.into_iter();
+    counts
+        .into_iter()
+        .map(|count| prep_row(items.by_ref().take(count).collect(), gap, height).into_any_element())
+        .collect()
 }
 
 impl SelectView {
@@ -656,6 +722,7 @@ impl SelectView {
             system_audio: cfg.system_audio,
             mic_audio: cfg.mic_audio,
             show_cursor: cfg.show_cursor,
+            capture_data: false,
             drag: None,
         });
         cx.notify();
@@ -863,19 +930,30 @@ impl SelectView {
             system_audio,
             mic_audio,
             show_cursor,
+            capture_data: cfg!(windows) && format == record::RecordFormat::Mp4 && prep.capture_data,
         };
 
         self.session.finish(Some(self.index), cx);
         let main = self.main.clone();
-        main.update(cx, |state, cx| {
-            state.capturing = false;
-            if let Err(err) = record::start_recording(spec, cx.entity(), cx) {
-                let msg = tr_fmt("rec.failed", &[("msg", &err)]);
-                state.set_status(&msg, cx);
-                crate::toast::show(cx, msg);
-            }
-        });
         window.remove_window();
+        // 避免录制浮窗在截图浮层尚未销毁时被其遮挡或跟随隐藏。
+        main.update(cx, |_, cx| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    state.capturing = false;
+                    if let Err(err) = record::start_recording(spec, cx.entity(), cx) {
+                        cap_log(&format!("录屏启动失败：{err}"));
+                        let msg = tr_fmt("rec.failed", &[("msg", &err)]);
+                        state.set_status(&msg, cx);
+                        crate::toast::show(cx, msg);
+                    }
+                });
+            })
+            .detach();
+        });
         cx.refresh_windows();
     }
 
@@ -903,69 +981,59 @@ impl SelectView {
         } else {
             0xC92A2A
         };
-        // 按首排实际字体测量宽度，再加按钮边框、内边距与固定间隙，不预留伸缩空白。
-        let labels: Vec<String> = record::AspectPreset::ALL
-            .into_iter()
-            .map(|preset| preset.label())
-            .chain(
-                record::SIZE_PRESETS
-                    .iter()
-                    .map(|(label, _, _)| (*label).to_string()),
-            )
-            .chain(std::iter::once(tr("rec.fullscreen")))
-            .collect();
+        // 控件自身携带实际测量宽度，新增按钮无需修改另一份标签列表。
         let rem = window.rem_size().as_f32();
-        let text_width: f32 = labels
-            .iter()
-            .map(|label| {
-                window
-                    .text_system()
-                    .shape_line(
-                        label.clone().into(),
-                        px(rem * 0.75),
-                        &[rgpui::TextRun {
-                            len: label.len(),
-                            font: window.text_style().font(),
-                            color: rgb(p.text).into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    )
-                    .width
-                    .as_f32()
-            })
-            .sum();
-        let count = labels.len() as f32;
-        let bar_w = (text_width + count * (rem + 2.0) + (count - 1.0) * rem * 0.25 + rem + 2.0)
-            .ceil()
-            .min((self.view_w - 16.0).max(1.0));
-        let bar_h = 74.0f32;
-        let bar_x =
-            (rect.0 + (rect.2 - bar_w) * 0.5).clamp(8.0, (self.view_w - bar_w - 8.0).max(8.0));
-        let bar_y = if rect.1 + rect.3 + bar_h + 12.0 <= self.view_h {
-            rect.1 + rect.3 + 8.0
-        } else {
-            (rect.1 - bar_h - 8.0).max(8.0)
+        let gap = rem * 0.25;
+        let measure = |label: &str| {
+            window
+                .text_system()
+                .shape_line(
+                    label.to_owned().into(),
+                    px(rem * 0.75),
+                    &[rgpui::TextRun {
+                        len: label.len(),
+                        font: window.text_style().font(),
+                        color: rgb(p.text).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                )
+                .width
+                .as_f32()
         };
-
-        let mut ratios = div().flex().items_center().gap_1();
+        let item = |label: String, element: Stateful<Div>, extra: f32| -> PrepBarItem {
+            // 固定控件外宽，预留文字舍入误差，不允许 Flex 把按钮压出底板。
+            let width = (measure(&label) + extra + 3.0).ceil();
+            PrepBarItem {
+                width,
+                element: element
+                    .w(px(width))
+                    .flex_shrink_0()
+                    .child(label)
+                    .into_any_element(),
+            }
+        };
+        let button = |id: rgpui::ElementId, active: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .bg(rgb(if active { p.selected } else { p.card }))
+                .text_color(rgb(if active { p.selected_text } else { p.muted }))
+                .border_1()
+                .border_color(rgb(p.border))
+        };
+        let mut presets = Vec::new();
         for preset in record::AspectPreset::ALL {
-            let active = prep.ratio == preset;
-            ratios = ratios.child(
-                div()
-                    .id(("rec-ratio", preset as usize))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(if active { p.selected } else { p.card }))
-                    .text_color(rgb(if active { p.selected_text } else { p.text }))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+            presets.push(item(
+                preset.label(),
+                button(("rec-ratio", preset as usize).into(), prep.ratio == preset).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         let bounds = (this.view_w, this.view_h);
                         if let Some(ref mut pr) = this.recording_prep {
                             pr.ratio = preset;
@@ -974,25 +1042,16 @@ impl SelectView {
                             }
                             cx.notify();
                         }
-                    }))
-                    .child(preset.label()),
-            );
+                    }),
+                ),
+                rem + 2.0,
+            ));
         }
-        let mut sizes = div().flex().items_center().gap_1();
         for (idx, (label, tw, th)) in record::SIZE_PRESETS.iter().enumerate() {
             let (tw, th) = (*tw, *th);
-            sizes = sizes.child(
-                div()
-                    .id(("rec-size", idx))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(p.card))
-                    .text_color(rgb(p.muted))
-                    .border_1()
-                    .border_color(rgb(p.border))
+            presets.push(item(
+                (*label).to_owned(),
+                button(("rec-size", idx).into(), false)
                     .hover(|s| s.bg(rgb(p.selected)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let scale = this.scale();
@@ -1002,22 +1061,13 @@ impl SelectView {
                             pr.rect = record::fit_rect_to_size(pr.rect, (tw, th), scale, bounds);
                             cx.notify();
                         }
-                    }))
-                    .child(*label),
-            );
+                    })),
+                rem + 2.0,
+            ));
         }
-        sizes = sizes.child(
-            div()
-                .id("rec-size-fullscreen")
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .bg(rgb(p.card))
-                .text_color(rgb(p.muted))
-                .border_1()
-                .border_color(rgb(p.border))
+        presets.push(item(
+            tr("rec.fullscreen"),
+            button("rec-size-fullscreen".into(), false)
                 .hover(|s| s.bg(rgb(p.selected)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let bounds = (this.view_w, this.view_h);
@@ -1026,211 +1076,177 @@ impl SelectView {
                         pr.rect = (0.0, 0.0, bounds.0, bounds.1);
                         cx.notify();
                     }
-                }))
-                .child(tr("rec.fullscreen")),
-        );
+                })),
+            rem + 2.0,
+        ));
 
-        // 首排只用固定间隙紧凑排列，第二排左右分组各自贴齐边缘。
-        let row1 = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(ratios)
-            .child(sizes);
-        let details = div().flex().items_center().gap_1().child(
+        let mut details = vec![item(
+            format!("{phys_w}×{phys_h}"),
             div()
+                .id("rec-dimensions")
                 .text_xs()
-                .text_color(rgb(p.muted))
-                .child(format!("{phys_w}×{phys_h}")),
-        );
-        let options = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .id("rec-fmt-btn")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(p.card))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                .text_color(rgb(p.muted)),
+            0.0,
+        )];
+        if !self.long_capture {
+            details.push(item(
+                prep.format.as_str().to_uppercase(),
+                button("rec-fmt-btn".into(), false).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(ref mut pr) = this.recording_prep {
+                        pr.format = match pr.format {
+                            record::RecordFormat::Mp4 => record::RecordFormat::Gif,
+                            record::RecordFormat::Gif => record::RecordFormat::Mp4,
+                        };
+                        if pr.format != record::RecordFormat::Mp4 {
+                            pr.capture_data = false;
+                        }
+                        cx.notify();
+                    }
+                })),
+                rem + 2.0,
+            ));
+            details.push(item(
+                format!("{} fps", prep.fps),
+                button("rec-fps-btn".into(), false).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(ref mut pr) = this.recording_prep {
+                        pr.fps = match pr.fps {
+                            15 => 30,
+                            30 => 60,
+                            _ => 15,
+                        };
+                        cx.notify();
+                    }
+                })),
+                rem + 2.0,
+            ));
+            if cfg!(windows) && prep.format == record::RecordFormat::Mp4 {
+                details.push(item(
+                    tr("rec.data"),
+                    button("rec-data-btn".into(), prep.capture_data).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(ref mut pr) = this.recording_prep {
+                                pr.capture_data = !pr.capture_data;
+                                cx.notify();
+                            }
+                        },
+                    )),
+                    rem + 2.0,
+                ));
+            }
+        }
+        let mut actions = Vec::new();
+        if cfg!(windows) && !self.long_capture {
+            actions.push(item(
+                tr("rec.cursor"),
+                button("rec-cursor-btn".into(), prep.show_cursor).on_click(cx.listener(
+                    |this, _, _, cx| {
                         if let Some(ref mut pr) = this.recording_prep {
-                            pr.format = match pr.format {
-                                record::RecordFormat::Mp4 => record::RecordFormat::Gif,
-                                record::RecordFormat::Gif => record::RecordFormat::Mp4,
-                            };
+                            pr.show_cursor = !pr.show_cursor;
                             cx.notify();
                         }
-                    }))
-                    .child(prep.format.as_str().to_uppercase()),
-            )
-            .child(
-                div()
-                    .id("rec-fps-btn")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(p.card))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(ref mut pr) = this.recording_prep {
-                            pr.fps = match pr.fps {
-                                15 => 30,
-                                30 => 60,
-                                _ => 15,
-                            };
-                            cx.notify();
-                        }
-                    }))
-                    .child(format!("{} fps", prep.fps)),
-            );
-
-        let mut actions =
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .when(cfg!(windows) && !self.long_capture, |el| {
-                    el.child(
-                        div()
-                            .id("rec-cursor-btn")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(rgb(if prep.show_cursor { p.selected } else { p.card }))
-                            .text_color(rgb(if prep.show_cursor {
-                                p.selected_text
-                            } else {
-                                p.muted
-                            }))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut pr) = this.recording_prep {
-                                    pr.show_cursor = !pr.show_cursor;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(tr("rec.cursor")),
-                    )
-                });
-        if cfg!(windows) && !self.long_capture && prep.format == record::RecordFormat::Mp4 {
-            actions = actions
-                .child(
-                    div()
-                        .id("rec-sys-audio")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(rgb(if prep.system_audio {
-                            p.selected
-                        } else {
-                            p.card
-                        }))
-                        .text_color(rgb(if prep.system_audio {
-                            p.selected_text
-                        } else {
-                            p.muted
-                        }))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    },
+                )),
+                rem + 2.0,
+            ));
+            if prep.format == record::RecordFormat::Mp4 {
+                actions.push(item(
+                    tr("rec.sys_audio"),
+                    button("rec-sys-audio".into(), prep.system_audio).on_click(cx.listener(
+                        |this, _, _, cx| {
                             if let Some(ref mut pr) = this.recording_prep {
                                 pr.system_audio = !pr.system_audio;
                                 cx.notify();
                             }
-                        }))
-                        .child(tr("rec.sys_audio")),
-                )
-                .child(
-                    div()
-                        .id("rec-mic-audio")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(rgb(if prep.mic_audio { p.selected } else { p.card }))
-                        .text_color(rgb(if prep.mic_audio {
-                            p.selected_text
-                        } else {
-                            p.muted
-                        }))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        },
+                    )),
+                    rem + 2.0,
+                ));
+                actions.push(item(
+                    tr("rec.mic_audio"),
+                    button("rec-mic-audio".into(), prep.mic_audio).on_click(cx.listener(
+                        |this, _, _, cx| {
                             if let Some(ref mut pr) = this.recording_prep {
                                 pr.mic_audio = !pr.mic_audio;
                                 cx.notify();
                             }
-                        }))
-                        .child(tr("rec.mic_audio")),
-                );
+                        },
+                    )),
+                    rem + 2.0,
+                ));
+            }
         }
-        actions = actions
-            .child(
-                div()
-                    .id("rec-cancel-btn")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(p.card))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.cancel(window, cx);
-                    }))
-                    .child(tr("rec.cancel")),
-            )
-            .child(
-                div()
-                    .id("rec-start-btn")
-                    .px_3()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(rgb(accent))
-                    .text_color(rgb(0xFFFFFF))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.long_capture {
-                            if let Some(prep) = this.recording_prep.take() {
-                                this.start_long(window, cx, prep.rect);
-                            }
-                        } else {
-                            this.start_recording_from_prep(window, cx);
+        actions.push(item(
+            tr("rec.cancel"),
+            button("rec-cancel-btn".into(), false)
+                .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
+            rem + 2.0,
+        ));
+        actions.push(item(
+            tr(if self.long_capture {
+                "long.start"
+            } else {
+                "rec.start"
+            }),
+            button("rec-start-btn".into(), false)
+                .px_3()
+                .bg(rgb(accent))
+                .text_color(rgb(0xFFFFFF))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.long_capture {
+                        if let Some(prep) = this.recording_prep.take() {
+                            this.start_long(window, cx, prep.rect);
                         }
-                    }))
-                    .child(tr(if self.long_capture {
-                        "long.start"
                     } else {
-                        "rec.start"
-                    })),
+                        this.start_recording_from_prep(window, cx);
+                    }
+                })),
+            rem * 1.5 + 2.0,
+        ));
+
+        let inner_padding = rem + 2.0;
+        let preset_width = prep_row_width(&presets, gap);
+        let detail_width = prep_row_width(&details, gap);
+        let action_width = prep_row_width(&actions, gap);
+        let bar_w = prep_panel_width(
+            preset_width,
+            detail_width,
+            action_width,
+            gap,
+            inner_padding,
+            self.view_w,
+        );
+        let inner_width = (bar_w - inner_padding).max(1.0);
+        let row_h = (rem * 1.6 + 2.0).ceil();
+        let mut rows = pack_prep_rows(presets, inner_width, gap, row_h);
+        if detail_width + gap * 2.0 + action_width <= inner_width + 0.1 {
+            rows.push(
+                div()
+                    .w_full()
+                    .h(px(row_h))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(prep_row(details, gap, row_h))
+                    .child(prep_row(actions, gap, row_h))
+                    .into_any_element(),
             );
-        let details = details.when(!self.long_capture, |el| el.child(options));
-        let row2 = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(details)
-            .child(actions);
+        } else {
+            // 窄屏改为逐项换行；高度随内容增长，录制按钮始终在底板内。
+            details.extend(actions);
+            rows.extend(pack_prep_rows(details, inner_width, gap, row_h));
+        }
+        let row_gap = rem * 0.5;
+        let bar_h = inner_padding
+            + rows.len() as f32 * row_h
+            + rows.len().saturating_sub(1) as f32 * row_gap;
+        let bar_x =
+            (rect.0 + (rect.2 - bar_w) * 0.5).clamp(8.0, (self.view_w - bar_w - 8.0).max(8.0));
+        let bar_y = if rect.1 + rect.3 + bar_h + 12.0 <= self.view_h {
+            rect.1 + rect.3 + 8.0
+        } else {
+            (rect.1 - bar_h - 8.0).max(8.0)
+        }
+        .min((self.view_h - bar_h - 8.0).max(8.0));
 
         div()
             .id("rec-prep-bar")
@@ -1249,8 +1265,7 @@ impl SelectView {
             .gap_2()
             // 阻止点击控制条穿透到底层画布触发重新框选。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(row1)
-            .child(row2)
+            .children(rows)
     }
 
     /// 左键拖拽期间按 T：锁定当前选区，关闭浮层后后台识别并直接复制文字。
@@ -1956,6 +1971,31 @@ mod tests {
     //! 浮层坐标换算单测：副屏原点偏移与跨屏裁剪（纯函数，不依赖窗口）。
 
     use super::*;
+
+    #[test]
+    fn prep_panel_expands_for_later_controls_and_respects_viewport() {
+        let regular = prep_panel_width(480.0, 180.0, 230.0, 4.0, 18.0, 1920.0);
+        let added = prep_panel_width(480.0, 250.0, 280.0, 4.0, 18.0, 1920.0);
+        assert_eq!(regular, 498.0);
+        assert_eq!(added, 556.0);
+        assert_eq!(
+            prep_panel_width(480.0, 250.0, 280.0, 4.0, 18.0, 400.0),
+            384.0
+        );
+    }
+
+    #[test]
+    fn prep_rows_keep_every_control_when_wrapping() {
+        let items = [62.0, 45.0, 52.0, 54.0, 64.0, 58.0, 50.0, 62.0];
+        let counts = prep_line_counts(items, 180.0, 4.0);
+        assert_eq!(counts.iter().sum::<usize>(), items.len());
+        let mut offset = 0;
+        for count in counts {
+            let used = items[offset..offset + count].iter().sum::<f32>() + (count - 1) as f32 * 4.0;
+            assert!(used <= 180.0);
+            offset += count;
+        }
+    }
 
     /// 分支选区不依赖鼠标按住，且有效拖框始终优先于悬停窗口。
     #[test]

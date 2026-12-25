@@ -81,6 +81,39 @@ pub fn set_always_on_top(window: &rgpui::Window) {
     }
 }
 
+/// 将录制控制条显式显示并设为置顶，不抢走正在录制的应用焦点。
+#[cfg(target_os = "windows")]
+pub fn show_record_control(window: &rgpui::Window) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowPos,
+    };
+    let hwnd = win32_hwnd(window).ok_or_else(|| "录屏控制条没有原生窗口".to_string())?;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .map_err(|error| error.to_string())?;
+        if !IsWindowVisible(hwnd).as_bool() {
+            return Err("录屏控制条仍不可见".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 其他平台沿用原窗口显示流程。
+#[cfg(not(target_os = "windows"))]
+pub fn show_record_control(window: &rgpui::Window) -> Result<(), String> {
+    set_always_on_top(window);
+    Ok(())
+}
+
 /// 非 Windows 平台暂留空实现。
 #[cfg(not(target_os = "windows"))]
 pub fn set_always_on_top(_window: &rgpui::Window) {}

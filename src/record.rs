@@ -236,6 +236,17 @@ pub struct RecordSpec {
     pub mic_audio: bool,
     /// 是否在录屏画面中叠加系统鼠标光标。
     pub show_cursor: bool,
+    /// 当前录制是否主动开启鼠标及键盘交互数据，仅 Windows MP4 支持。
+    pub capture_data: bool,
+}
+
+#[cfg(windows)]
+mod interaction;
+
+/// 本次录屏已经成功保存；数据模式可单独报告数据扩展写入失败。
+struct RecordingOutcome {
+    data_saved: bool,
+    data_error: Option<String>,
 }
 
 /// 正在进行的录屏共享控制状态。
@@ -243,6 +254,9 @@ struct ActiveSession {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
+    /// 仅在数据录制时存在，与录像帧共享暂停时间基。
+    #[cfg(windows)]
+    data_clock: Option<Arc<interaction::Clock>>,
     hud_windows: Arc<Mutex<Vec<AnyWindowHandle>>>,
     border_window: Arc<Mutex<Option<BorderWindowHandle>>>,
 }
@@ -280,6 +294,10 @@ pub fn toggle_pause() -> bool {
         && let Some(session) = guard.as_ref()
     {
         let prev = session.paused_flag.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(clock) = &session.data_clock {
+            clock.pause(!prev);
+        }
         session.paused_flag.store(!prev, Ordering::Relaxed);
         return !prev;
     }
@@ -291,6 +309,10 @@ pub fn stop_active() -> bool {
     if let Ok(guard) = active_slot().lock()
         && let Some(session) = guard.as_ref()
     {
+        #[cfg(windows)]
+        if let Some(clock) = &session.data_clock {
+            clock.finish();
+        }
         session.stop_flag.store(true, Ordering::SeqCst);
         return true;
     }
@@ -302,6 +324,10 @@ pub fn cancel_active() -> bool {
     if let Ok(guard) = active_slot().lock()
         && let Some(session) = guard.as_ref()
     {
+        #[cfg(windows)]
+        if let Some(clock) = &session.data_clock {
+            clock.finish();
+        }
         session.cancel_flag.store(true, Ordering::SeqCst);
         session.stop_flag.store(true, Ordering::SeqCst);
         return true;
@@ -438,6 +464,10 @@ pub fn start_recording(
     let paused_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let elapsed_ms = Arc::new(AtomicU64::new(0));
+    // 普通录屏不分配输入采集时钟，不创建输入观察线程。
+    #[cfg(windows)]
+    let data_clock = (spec.capture_data && spec.format == RecordFormat::Mp4)
+        .then(|| Arc::new(interaction::Clock::default()));
     let hud_windows = Arc::new(Mutex::new(Vec::new()));
     let border_window = Arc::new(Mutex::new(None));
 
@@ -447,12 +477,18 @@ pub fn start_recording(
             stop_flag: stop_flag.clone(),
             paused_flag: paused_flag.clone(),
             cancel_flag: cancel_flag.clone(),
+            #[cfg(windows)]
+            data_clock: data_clock.clone(),
             hud_windows: hud_windows.clone(),
             border_window: border_window.clone(),
         });
     }
 
-    open_hud_windows(&spec, &elapsed_ms, &hud_windows, &border_window, cx);
+    // 创建控制条失败时拒绝无界面录制；避免无法暂停或停止的后台会话。
+    if let Err(error) = open_hud_windows(&spec, &elapsed_ms, &hud_windows, &border_window, cx) {
+        cleanup_session(cx);
+        return Err(error);
+    }
     // 注册临时全局 Shift+Esc 停止组合键，避免与常规 Esc 或 F9 冲突。
     if let Ok(key) = rgpui::Keystroke::parse("shift-escape") {
         cx.unregister_global_hotkey(STOP_HOTKEY_SHIFT_ESC_ID);
@@ -571,9 +607,13 @@ pub fn start_recording(
                         &spec_for_bg,
                         &out_for_pipeline,
                         frame_rx,
-                        &stop_for_bg,
-                        &paused_for_bg,
-                        &elapsed_for_bg,
+                        PipelineControl {
+                            stop: &stop_for_bg,
+                            paused: &paused_for_bg,
+                            elapsed_ms: &elapsed_for_bg,
+                            #[cfg(windows)]
+                            data_clock,
+                        },
                     ),
                 )
             })
@@ -587,9 +627,15 @@ pub fn start_recording(
             }
             cleanup_session(cx);
             match result {
-                Ok(_saved_path) => {
+                Ok(outcome) => {
                     feedback::completed();
-                    let msg = tr("rec.saved");
+                    let msg = if let Some(err) = outcome.data_error {
+                        tr_fmt("rec.data_failed", &[("msg", &err)])
+                    } else if outcome.data_saved {
+                        tr("rec.data_saved")
+                    } else {
+                        tr("rec.saved")
+                    };
                     main.update(cx, |state, cx| {
                         state.set_status(&msg, cx);
                     });
@@ -730,15 +776,28 @@ fn pack_rgba_exact(img: &RgbaImage, width: u32, height: u32, buf: &mut [u8]) {
 }
 
 /// 通过 FFmpeg 独立子进程执行编码（视频经 stdin 写入，音频经命名管道写入）。
+struct PipelineControl<'a> {
+    stop: &'a Arc<AtomicBool>,
+    paused: &'a Arc<AtomicBool>,
+    elapsed_ms: &'a Arc<AtomicU64>,
+    #[cfg(windows)]
+    data_clock: Option<Arc<interaction::Clock>>,
+}
+
 fn run_ffmpeg_pipeline(
     ffmpeg: &Path,
     spec: &RecordSpec,
     out_path: &Path,
     frame_rx: mpsc::Receiver<RgbaImage>,
-    stop: &Arc<AtomicBool>,
-    paused: &Arc<AtomicBool>,
-    elapsed_ms: &Arc<AtomicU64>,
-) -> Result<PathBuf, String> {
+    control: PipelineControl<'_>,
+) -> Result<RecordingOutcome, String> {
+    let PipelineControl {
+        stop,
+        paused,
+        elapsed_ms,
+        #[cfg(windows)]
+        data_clock,
+    } = control;
     let width = (spec.crop_px.2 & !1).max(16);
     let height = (spec.crop_px.3 & !1).max(16);
     let fps = spec.fps.clamp(5, 60);
@@ -810,6 +869,20 @@ fn run_ffmpeg_pipeline(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
+    // 在启动编码器前验证交互采集可用；仅数据模式安装鼠标和键盘钩子。
+    #[cfg(windows)]
+    let mut collector = data_clock
+        .as_ref()
+        .map(|clock| {
+            interaction::Collector::start(
+                clock.clone(),
+                (spec.border_px.0 + 3, spec.border_px.1 + 3),
+                width,
+                height,
+            )
+            .map_err(|error| format!("无法启动录屏交互数据：{error}"))
+        })
+        .transpose()?;
     let mut child = cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -827,6 +900,8 @@ fn run_ffmpeg_pipeline(
         let stop = stop.clone();
         let paused = paused.clone();
         let elapsed_ms = elapsed_ms.clone();
+        #[cfg(windows)]
+        let data_clock = data_clock.clone();
         std::thread::spawn(move || {
             // 3. 以恒定帧率向 FFmpeg stdin 输送裁剪后的 RGBA 帧。
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
@@ -837,10 +912,22 @@ fn run_ffmpeg_pipeline(
             let mut next_frame_ns: u64 = 0;
             let interval_ns = frame_interval.as_nanos() as u64;
             let mut written_frames: u64 = 0;
+            #[cfg(windows)]
+            if let Some(clock) = &data_clock {
+                clock.start();
+            }
 
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
-                if !paused.load(Ordering::Relaxed) {
+                // 数据模式使用与输入相同的媒体时间基，普通录屏保留原逻辑。
+                #[cfg(windows)]
+                let data_elapsed = data_clock.as_ref().map(|clock| clock.elapsed_ns());
+                #[cfg(not(windows))]
+                let data_elapsed: Option<u64> = None;
+                if let Some(ns) = data_elapsed {
+                    active_ns = ns;
+                    elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
+                } else if !paused.load(Ordering::Relaxed) {
                     active_ns += now.duration_since(last_tick).as_nanos() as u64;
                     elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
                 }
@@ -865,6 +952,10 @@ fn run_ffmpeg_pipeline(
                 std::thread::sleep(Duration::from_millis(6));
             }
 
+            #[cfg(windows)]
+            if let Some(clock) = &data_clock {
+                clock.finish();
+            }
             written_frames
         })
     };
@@ -900,7 +991,22 @@ fn run_ffmpeg_pipeline(
             tail
         });
     }
-    Ok(out_path.to_path_buf())
+    // 仅在 FFmpeg 完全封装并退出后追加数据，绝不与编码器并发写同一个 MP4。
+    #[cfg(windows)]
+    if let Some(collector) = collector.as_mut() {
+        let outcome = collector.finish().and_then(|events| {
+            interaction::append_mp4(out_path, width, height, fps, written_frames, &events)
+                .map_err(|error| error.to_string())
+        });
+        return Ok(RecordingOutcome {
+            data_saved: outcome.is_ok(),
+            data_error: outcome.err(),
+        });
+    }
+    Ok(RecordingOutcome {
+        data_saved: false,
+        data_error: None,
+    })
 }
 
 /// Windows 命令行录屏实现：真实窗口/显示器 WGC 帧经 stdin 交给 FFmpeg。
@@ -2409,7 +2515,7 @@ fn open_hud_windows(
     hud_windows: &Arc<Mutex<Vec<AnyWindowHandle>>>,
     border_window: &Arc<Mutex<Option<BorderWindowHandle>>>,
     cx: &mut App,
-) {
+) -> Result<(), String> {
     let origin_x = spec.display_bounds.origin.x.as_f32();
     let origin_y = spec.display_bounds.origin.y.as_f32();
     let (rx, ry, rw, rh) = spec.view_rect;
@@ -2428,7 +2534,12 @@ fn open_hud_windows(
     let bar_h = 38.0f32;
     let disp_h = spec.display_bounds.size.height.as_f32();
     let disp_w = spec.display_bounds.size.width.as_f32();
-    let bar_w = 356.0f32.min((disp_w - 16.0).max(1.0));
+    let bar_w = (if spec.capture_data {
+        404.0f32
+    } else {
+        356.0f32
+    })
+    .min((disp_w - 16.0).max(1.0));
     let bar_x = (x + (rw - bar_w) * 0.5).clamp(
         origin_x + 8.0,
         (origin_x + disp_w - bar_w - 8.0).max(origin_x + 8.0),
@@ -2439,41 +2550,54 @@ fn open_hud_windows(
         (y - bar_h - 8.0).max(origin_y + 8.0)
     };
 
-    if let Ok(handle) = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(bar_x), px(bar_y)),
-                size(px(bar_w), px(bar_h)),
-            ))),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
-            ..Default::default()
-        },
-        |window, cx| {
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(bar_x), px(bar_y)),
+                    size(px(bar_w), px(bar_h)),
+                ))),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            },
+            |window, cx| {
+                exclude_from_capture(window);
+                set_always_on_top(window);
+                let elapsed = elapsed_ms.clone();
+                cx.new(|cx| RecordControlBar::new(elapsed, spec.capture_data, cx))
+            },
+        )
+        .map_err(|error| format!("无法打开录屏控制条：{error}"))?;
+    hud_windows
+        .lock()
+        .map_err(|error| error.to_string())?
+        .push(handle.into());
+    // 窗口完成创建后再显式显示并置顶；避免启动时隐藏状态或窗口顺序影响 HUD。
+    handle
+        .update(cx, |_, window, _| {
             exclude_from_capture(window);
-            set_always_on_top(window);
-            let elapsed = elapsed_ms.clone();
-            cx.new(|cx| RecordControlBar::new(elapsed, cx))
-        },
-    ) && let Ok(mut list) = hud_windows.lock()
-    {
-        list.push(handle.into());
-    }
+            crate::window::show_record_control(window)
+        })
+        .map_err(|error| format!("无法显示录屏控制条：{error}"))??;
+    crate::capture::cap_log("录屏控制条已创建并显示");
+    Ok(())
 }
 
 /// 录制中的悬浮控制条（计时器 + 取消 + 暂停/继续 + 停止保存）。
 struct RecordControlBar {
     elapsed_ms: Arc<AtomicU64>,
+    capture_data: bool,
     focus_handle: FocusHandle,
 }
 
 impl RecordControlBar {
-    fn new(elapsed_ms: Arc<AtomicU64>, cx: &mut Context<Self>) -> Self {
+    fn new(elapsed_ms: Arc<AtomicU64>, capture_data: bool, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2490,6 +2614,7 @@ impl RecordControlBar {
         .detach();
         Self {
             elapsed_ms,
+            capture_data,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -2532,7 +2657,18 @@ impl Render for RecordControlBar {
                             .rounded_full()
                             .bg(rgb(if paused { 0xF59F00 } else { 0xE03131 })),
                     )
-                    .child(div().text_sm().child(timer_text)),
+                    .child(div().text_sm().child(timer_text))
+                    .when(self.capture_data, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.selected_text))
+                                .bg(rgb(p.selected))
+                                .rounded_sm()
+                                .px_1()
+                                .child(tr("rec.data")),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2611,6 +2747,8 @@ mod tests {
                 stop_flag: stop.clone(),
                 paused_flag: Arc::new(AtomicBool::new(false)),
                 cancel_flag: cancel.clone(),
+                #[cfg(windows)]
+                data_clock: None,
                 hud_windows: Arc::new(Mutex::new(Vec::new())),
                 border_window: Arc::new(Mutex::new(None)),
             });
