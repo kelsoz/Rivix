@@ -217,11 +217,7 @@ pub(crate) fn prepare_screenshot_overlay(
     };
     if let Some(hwnd) = win32_hwnd(window) {
         unsafe {
-            let _ = SetPropW(
-                hwnd,
-                w!("Rivix.FrozenSelection.v1"),
-                Some(HANDLE(1usize as *mut _)),
-            );
+            let _ = SetPropW(hwnd, w!("Rivix.FrozenSelection.v1"), Some(HANDLE(hwnd.0)));
         }
         // 将冻结帧抬到置顶窗口组最上面，避免初次激活时被 Dock 抢回层级。
         set_always_on_top(window);

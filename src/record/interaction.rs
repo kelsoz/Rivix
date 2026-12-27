@@ -15,14 +15,17 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     System::LibraryLoader::GetModuleHandleW,
+    System::Threading::GetCurrentProcessId,
+    UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
     UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetPhysicalCursorPos, GetWindowRect,
-        KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+        PM_REMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     },
 };
 
@@ -39,6 +42,12 @@ const MOUSE_UP: u8 = 2;
 const KEY_DOWN: u8 = 3;
 const KEY_UP: u8 = 4;
 const RESET: u8 = 5;
+// 与 v1 输入记录兼容：旧 OpenCut 忽略未知 kind，新版仍使用同一个隐私扩展盒。
+const WINDOW_TOP_LEFT: u8 = 6;
+const WINDOW_BOTTOM_RIGHT: u8 = 7;
+const WINDOW_INTERVAL_US: u64 = 100_000;
+const WINDOW_VALID: u16 = 1;
+const WINDOW_DISCONTINUITY: u16 = 2;
 
 /// 录屏媒体时钟，暂停期间冻结；视频写入与数据采集使用同一时间基。
 #[derive(Default)]
@@ -141,6 +150,31 @@ impl Crop {
         Some((norm(x, self.width), norm(y, self.height)))
     }
 
+    // 窗口数据使用视频边缘归一化（不是光标像素中心），只保存与录屏相交的矩形。
+    fn window_rect(self, rect: RECT) -> Option<WindowRect> {
+        if self.width == 0 || self.height == 0 || !self.intersects(rect) {
+            return None;
+        }
+        let x = i64::from(self.x);
+        let y = i64::from(self.y);
+        let w = i64::from(self.width);
+        let h = i64::from(self.height);
+        let left = (i64::from(rect.left) - x).clamp(0, w);
+        let top = (i64::from(rect.top) - y).clamp(0, h);
+        let right = (i64::from(rect.right) - x).clamp(0, w);
+        let bottom = (i64::from(rect.bottom) - y).clamp(0, h);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let norm = |v: i64, extent: i64| ((v * 65535 + extent / 2) / extent) as u16;
+        Some(WindowRect {
+            left: norm(left, w),
+            top: norm(top, h),
+            right: norm(right, w),
+            bottom: norm(bottom, h),
+        })
+    }
+
     fn intersects(self, rect: RECT) -> bool {
         i64::from(rect.right) > i64::from(self.x)
             && i64::from(rect.left) < i64::from(self.x) + i64::from(self.width)
@@ -149,7 +183,7 @@ impl Crop {
     }
 }
 
-/// 一个 16 字节交互记录。鼠标坐标只保存成品画面内的归一化值；键盘仅保存键码和扫描码。
+/// 一个 16 字节交互记录。鼠标与窗口仅保存成品画面内的归一化坐标；键盘仅保存键码和扫描码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Event {
     time_us: u64,
@@ -173,6 +207,122 @@ impl Event {
     }
 }
 
+// 仅驻内存的窗口标识用于区分切换，不写入 HWND、PID、窗口标题或应用名。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowRect {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+#[derive(Default)]
+struct WindowTracker {
+    observed: bool,
+    foreground: usize,
+    rect: Option<WindowRect>,
+    next_bounds_us: u64,
+}
+
+impl WindowTracker {
+    fn should_sample(&self, time_us: u64, foreground: usize) -> bool {
+        !self.observed || self.foreground != foreground || time_us >= self.next_bounds_us
+    }
+
+    // 矩形不变不产生记录；切换窗口、恢复录制、失效/重新有效时设置不连续标志。
+    fn observe(
+        &mut self,
+        time_us: u64,
+        foreground: usize,
+        rect: Option<WindowRect>,
+        events: &mut Vec<Event>,
+    ) {
+        let first = !self.observed;
+        let changed_window = first || self.foreground != foreground;
+        let changed_validity = self.rect.is_some() != rect.is_some();
+        let changed_rect = self.rect != rect;
+        self.observed = true;
+        self.foreground = foreground;
+        self.rect = rect;
+        self.next_bounds_us = time_us.saturating_add(WINDOW_INTERVAL_US);
+        if !first && !changed_rect && (!changed_window || rect.is_none()) && !changed_validity {
+            return;
+        }
+        // 不相交的前台窗口之间切换无需重复记录空状态。
+        // 第一次/恢复仍保留明确状态。
+        let flags = (if rect.is_some() { WINDOW_VALID } else { 0 })
+            | (if changed_window || changed_validity {
+                WINDOW_DISCONTINUITY
+            } else {
+                0
+            });
+        let (left, top, right, bottom) =
+            rect.map_or((0, 0, 0, 0), |r| (r.left, r.top, r.right, r.bottom));
+        events.push(Event {
+            time_us,
+            a: left,
+            b: top,
+            kind: WINDOW_TOP_LEFT,
+            code: 0,
+            flags,
+        });
+        events.push(Event {
+            time_us,
+            a: right,
+            b: bottom,
+            kind: WINDOW_BOTTOM_RIGHT,
+            code: 0,
+            flags,
+        });
+    }
+
+    fn reset_for_resume(&mut self) {
+        // 暂停间隔被去除；恢复时强制重新观测，绝不跨暂停插值。
+        self.observed = false;
+        self.next_bounds_us = 0;
+    }
+}
+
+// 优先读取 DWM 可见窗框，去掉透明缩放边界，不记录自身悬浮控制条。
+fn visible_foreground_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.0.is_null() || unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+        return None;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+    {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_err()
+    {
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    }
+    (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+}
+
 struct State {
     crop: Crop,
     clock: Arc<Clock>,
@@ -181,6 +331,7 @@ struct State {
     keys: [bool; 256],
     was_active: bool,
     next_sample_us: u64,
+    window: WindowTracker,
 }
 
 impl State {
@@ -193,6 +344,7 @@ impl State {
             keys: [false; 256],
             was_active: false,
             next_sample_us: 0,
+            window: WindowTracker::default(),
         }
     }
 
@@ -277,12 +429,21 @@ impl State {
             if !self.was_active {
                 self.was_active = true;
                 self.next_sample_us = time_us;
+                self.window.reset_for_resume();
             }
             if time_us >= self.next_sample_us {
                 let mut point = POINT::default();
                 // 物理屏幕坐标与录屏光标叠加使用相同裁剪原点。
                 if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() {
                     self.mouse(time_us, point.x, point.y, POSITION, 0);
+                }
+                // 复用 30Hz 位置采样了解前台切换，窗口位置/尺寸只在变化或 10Hz 检查时查询。
+                let foreground = unsafe { GetForegroundWindow() };
+                let id = foreground.0 as usize;
+                if self.window.should_sample(time_us, id) {
+                    let rect = visible_foreground_rect(foreground)
+                        .and_then(|rect| self.crop.window_rect(rect));
+                    self.window.observe(time_us, id, rect, &mut self.events);
                 }
                 // 只采集真实当前位置；编码延迟时不补造历史点。
                 self.next_sample_us = (((time_us * u64::from(RATE) / 1_000_000) + 1) * 1_000_000)
@@ -391,6 +552,10 @@ impl Collector {
         let handle = thread::Builder::new()
             .name("rivix-record-input".into())
             .spawn(move || {
+                // 独立采集线程使用物理像素 DPI 上下文，GetWindowRect 回退也与录屏选区一致。
+                let _ = unsafe {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                };
                 STATE.with(|state| *state.borrow_mut() = Some(State::new(crop, clock)));
                 let module = match unsafe { GetModuleHandleW(None) } {
                     Ok(module) => HINSTANCE(module.0),
@@ -637,6 +802,97 @@ mod tests {
     }
 
     #[test]
+    fn window_bounds_clip_to_physical_recording_area_and_use_edges() {
+        let crop = Crop {
+            x: -1600,
+            y: 20,
+            width: 1600,
+            height: 900,
+        };
+        assert_eq!(
+            crop.window_rect(RECT {
+                left: -2000,
+                top: 0,
+                right: 100,
+                bottom: 1000
+            }),
+            Some(WindowRect {
+                left: 0,
+                top: 0,
+                right: 65535,
+                bottom: 65535
+            })
+        );
+        assert_eq!(
+            crop.window_rect(RECT {
+                left: -800,
+                top: 470,
+                right: 0,
+                bottom: 920
+            }),
+            Some(WindowRect {
+                left: 32768,
+                top: 32768,
+                right: 65535,
+                bottom: 65535
+            })
+        );
+        assert_eq!(
+            crop.window_rect(RECT {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn window_records_only_changes_and_marks_discontinuous_switches() {
+        let a = WindowRect {
+            left: 0,
+            top: 0,
+            right: 20000,
+            bottom: 40000,
+        };
+        let b = WindowRect {
+            left: 100,
+            top: 200,
+            right: 20100,
+            bottom: 40200,
+        };
+        let mut tracker = WindowTracker::default();
+        let mut events = Vec::new();
+        assert!(tracker.should_sample(0, 1));
+        tracker.observe(0, 1, Some(a), &mut events);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].flags, WINDOW_VALID | WINDOW_DISCONTINUITY);
+        assert_eq!(events[0].kind, WINDOW_TOP_LEFT);
+        assert_eq!(events[1].kind, WINDOW_BOTTOM_RIGHT);
+        assert!(!tracker.should_sample(99_999, 1));
+        assert!(tracker.should_sample(99_999, 2));
+        tracker.observe(100_000, 1, Some(a), &mut events);
+        assert_eq!(events.len(), 2);
+        tracker.observe(200_000, 1, Some(b), &mut events);
+        assert_eq!(events[2].flags, WINDOW_VALID);
+        tracker.observe(201_000, 2, Some(b), &mut events);
+        assert_eq!(events[4].flags, WINDOW_VALID | WINDOW_DISCONTINUITY);
+        tracker.observe(202_000, 3, None, &mut events);
+        assert_eq!(events[6].flags, WINDOW_DISCONTINUITY);
+        tracker.observe(203_000, 4, None, &mut events);
+        assert_eq!(events.len(), 8);
+        tracker.reset_for_resume();
+        tracker.observe(203_000, 4, None, &mut events);
+        assert_eq!(events.len(), 10);
+        assert_eq!(events[8].flags, WINDOW_DISCONTINUITY);
+        for pair in events.chunks_exact(2) {
+            assert_eq!(pair[0].time_us, pair[1].time_us);
+            assert_eq!(pair[0].flags, pair[1].flags);
+        }
+    }
+
+    #[test]
     fn clock_excludes_pause() {
         let clock = Clock::default();
         assert!(clock.stamp().is_none());
@@ -786,6 +1042,41 @@ mod tests {
         )
         .unwrap() as usize;
         assert!(insertion < original.len(), "测试素材必须包含末尾 mfra");
+        let mut events = events.to_vec();
+        let mut windows = WindowTracker::default();
+        windows.observe(
+            300_000,
+            1,
+            Some(WindowRect {
+                left: 1000,
+                top: 2000,
+                right: 40000,
+                bottom: 50000,
+            }),
+            &mut events,
+        );
+        windows.observe(
+            500_000,
+            1,
+            Some(WindowRect {
+                left: 1200,
+                top: 2000,
+                right: 40200,
+                bottom: 50000,
+            }),
+            &mut events,
+        );
+        windows.observe(
+            800_000,
+            2,
+            Some(WindowRect {
+                left: 0,
+                top: 0,
+                right: 65535,
+                bottom: 65535,
+            }),
+            &mut events,
+        );
         append_mp4(&path, 320, 240, 30, 60, &events).unwrap();
         let after = std::fs::read(&path).unwrap();
         assert_eq!(original[..insertion], after[..insertion]);
@@ -815,8 +1106,20 @@ mod tests {
         clock.finish();
         let events = collector.finish().unwrap();
         assert!(events.iter().filter(|e| e.kind == POSITION).count() >= 4);
-        assert!(events.iter().all(|e| e.kind == POSITION || e.kind == RESET));
-        assert!(events.iter().all(|e| e.flags == 0));
+        assert!(events.iter().all(|e| matches!(
+            e.kind,
+            POSITION | RESET | WINDOW_TOP_LEFT | WINDOW_BOTTOM_RIGHT
+        )));
+        assert!(
+            events
+                .iter()
+                .all(|e| e.flags & WINDOW_VALID == 0 && e.a == 0 && e.b == 0)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == WINDOW_TOP_LEFT && e.flags == WINDOW_DISCONTINUITY)
+        );
         assert!(events.iter().any(|e| e.kind == RESET));
         assert!(events.windows(2).all(|w| w[0].time_us <= w[1].time_us));
     }

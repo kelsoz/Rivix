@@ -62,18 +62,16 @@ fn main() {
     // 守卫必须存活整个进程期，故意泄漏持有到进程结束。
     let Ok(_guard) = rgpui::SingleInstance::acquire("rivix") else {
         #[cfg(windows)]
-        if capture_ui {
-            if let Err(error) = capture_request::publish() {
-                eprintln!("Rivix capture request failed: {error}");
-                std::process::exit(2);
-            }
+        if capture_ui && let Err(error) = capture_request::publish() {
+            eprintln!("Rivix capture request failed: {error}");
+            std::process::exit(2);
         }
         #[cfg(windows)]
-        if let Some(path) = edit_ui {
-            if let Err(error) = capture_request::publish_edit(&path) {
-                eprintln!("Rivix edit request failed: {error}");
-                std::process::exit(2);
-            }
+        if let Some(path) = edit_ui
+            && let Err(error) = capture_request::publish_edit(&path)
+        {
+            eprintln!("Rivix edit request failed: {error}");
+            std::process::exit(2);
         }
         return;
     };

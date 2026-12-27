@@ -236,7 +236,7 @@ pub struct RecordSpec {
     pub mic_audio: bool,
     /// 是否在录屏画面中叠加系统鼠标光标。
     pub show_cursor: bool,
-    /// 当前录制是否主动开启鼠标及键盘交互数据，仅 Windows MP4 支持。
+    /// 当前录制是否主动开启鼠标、键盘及前台窗口几何数据，仅 Windows MP4 支持。
     pub capture_data: bool,
 }
 
