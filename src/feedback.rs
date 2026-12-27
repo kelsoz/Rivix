@@ -71,6 +71,16 @@ pub fn dock_saved_shot(path: &std::path::Path) -> bool {
         .is_some_and(|bytes| dock_send(&bytes))
 }
 
+/// 将已经保存完成的录屏文件交给综合岛；只传文件引用，不传视频数据。
+pub fn dock_saved_recording(path: &std::path::Path) -> bool {
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    serde_json::to_vec(&["saved-recording", path])
+        .ok()
+        .is_some_and(|bytes| dock_send(&bytes))
+}
+
 fn dock_send(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > 4096 {
         return false;
