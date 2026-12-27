@@ -642,7 +642,13 @@ pub fn start_recording(
                     });
                     if important {
                         toast::show_important(cx, msg);
-                    } else {
+                    } else if !feedback::dock_success(
+                        &msg,
+                        &out_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default(),
+                    ) {
                         toast::show(cx, msg);
                     }
                 }

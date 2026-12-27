@@ -355,7 +355,11 @@ pub fn open_image_for_edit_in_app(main: Entity<RivixApp>, cx: &mut rgpui::App) {
 }
 
 /// 从 `App` 上下文直接按路径打开预览窗口（异步选图任务内部用）。
-fn open_viewer_in_app(main: Entity<RivixApp>, cx: &mut rgpui::App, preview: PreviewImage) {
+pub(crate) fn open_viewer_in_app(
+    main: Entity<RivixApp>,
+    cx: &mut rgpui::App,
+    preview: PreviewImage,
+) {
     // 固定窗口布局与 `open_viewer` 一致：窗口跟随显示器，图片居中适配。
     let (disp_w, disp_h) = cx
         .primary_display()

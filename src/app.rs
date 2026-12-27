@@ -400,8 +400,11 @@ pub(crate) fn finish_saved_capture(
         &[("path", &preview.path.display().to_string())],
     );
     state.last_preview = Some(preview.clone());
+    let delivered = crate::feedback::dock_saved_shot(&preview.path);
     state.push_recent(preview.path, message.clone(), cx);
-    toast::show(cx, message);
+    if !delivered {
+        toast::show(cx, message);
+    }
 }
 
 /// 截图完成后只按设置复制到剪贴板，保留临时预览供用户手动保存。

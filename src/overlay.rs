@@ -1304,6 +1304,10 @@ impl SelectView {
                 let _ = weak.update(cx, |state, cx| {
                     state.capturing = false;
                     let important = !matches!(&result, Ok(text) if !text.is_empty());
+                    let preview = result
+                        .as_ref()
+                        .ok()
+                        .map(|text| crate::feedback::ocr_preview(text));
                     let message = match result {
                         Ok(text) if !text.is_empty() => {
                             cx.write_to_clipboard(rgpui::ClipboardItem::new_string(text));
@@ -1316,7 +1320,14 @@ impl SelectView {
                     state.set_status(&message, cx);
                     if important {
                         crate::toast::show_important(cx, message);
-                    } else {
+                    } else if !crate::feedback::dock_success(
+                        "OCR",
+                        preview
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&message),
+                    ) {
+                        // 未运行 Dock 时保留原设置；已交给 Dock 则不重复弹窗。
                         crate::toast::show(cx, message);
                     }
                 });

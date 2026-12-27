@@ -204,7 +204,31 @@ pub(crate) fn prepare_screenshot_overlay(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// 仅标记已建立的冻结选区浮层；抓取首帧发生在此前，Dock 仍正常可见。
+/// 标记随 HWND 销毁自动消失，不改全屏应用兼容名单。
+#[cfg(target_os = "windows")]
+pub(crate) fn prepare_screenshot_overlay(
+    window: &rgpui::Window,
+    _display_id: Option<rgpui::DisplayId>,
+) {
+    use windows::{
+        Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW},
+        core::w,
+    };
+    if let Some(hwnd) = win32_hwnd(window) {
+        unsafe {
+            let _ = SetPropW(
+                hwnd,
+                w!("Rivix.FrozenSelection.v1"),
+                Some(HANDLE(1usize as *mut _)),
+            );
+        }
+        // 将冻结帧抬到置顶窗口组最上面，避免初次激活时被 Dock 抢回层级。
+        set_always_on_top(window);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn prepare_screenshot_overlay(
     _window: &rgpui::Window,
     _display_id: Option<rgpui::DisplayId>,

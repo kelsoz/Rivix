@@ -51,7 +51,11 @@ fn main() {
     let capture_ui = capture_request::is_invocation(std::env::args_os().skip(1));
     #[cfg(not(windows))]
     let capture_ui = false;
-    if !capture_ui && cli::is_cli_invocation() {
+    #[cfg(windows)]
+    let edit_ui = capture_request::edit_invocation(std::env::args_os().skip(1));
+    #[cfg(not(windows))]
+    let edit_ui: Option<std::path::PathBuf> = None;
+    if !capture_ui && edit_ui.is_none() && cli::is_cli_invocation() {
         std::process::exit(cli::run_cli());
     }
     // 单例守卫：已有实例在跑（托盘常驻）则直接退出，避免热键冲突与重复托盘图标。
@@ -61,6 +65,13 @@ fn main() {
         if capture_ui {
             if let Err(error) = capture_request::publish() {
                 eprintln!("Rivix capture request failed: {error}");
+                std::process::exit(2);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(path) = edit_ui {
+            if let Err(error) = capture_request::publish_edit(&path) {
+                eprintln!("Rivix edit request failed: {error}");
                 std::process::exit(2);
             }
         }
@@ -183,7 +194,24 @@ fn main() {
             let ipc_main = main.clone();
             cx.spawn(async move |cx| {
                 let mut capture_on_start = capture_ui;
+                let mut edit_on_start = edit_ui;
+                let edit_marker = capture_request::edit_request_path().ok();
                 loop {
+                    // 同一常驻实例复用现有标注窗口，无需二次选择文件。
+                    let edit = edit_on_start.take().or_else(|| {
+                        edit_marker
+                            .as_ref()
+                            .and_then(|p| capture_request::take_edit(p).ok().flatten())
+                    });
+                    if let Some(path) = edit {
+                        cx.update(|cx| {
+                            if let Some(preview) = viewer::preview_from_path(&path) {
+                                viewer::open_viewer_in_app(ipc_main.clone(), cx, preview);
+                            } else {
+                                toast::show_important(cx, i18n::tr("image.invalid"));
+                            }
+                        });
+                    }
                     let requested = capture_request::take(&marker).unwrap_or(false);
                     if std::mem::take(&mut capture_on_start) || requested {
                         cx.update(|cx| {
