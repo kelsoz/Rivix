@@ -202,18 +202,28 @@ fn set_clipboard_bytes(data: &[u8], format: u32) -> Result<(), String> {
 /// 同时写入 PNG / DIB / HDROP 三种格式，两类粘贴目标各取所需。
 #[cfg(target_os = "windows")]
 pub fn copy_image_and_file_to_clipboard(png: &[u8], path: &Path) -> Result<(), String> {
-    write_image_clipboard(png, path, png_to_dib_bytes(png))
+    write_image_clipboard(png, path, png_to_dib_bytes(png), false)
 }
 
 /// 截图专用复制入口，复用内存中的 RGBA，保留 PNG、DIB 与文件三种格式。
 #[cfg(target_os = "windows")]
 pub fn copy_capture_to_clipboard(png: &[u8], img: &RgbaImage, path: &Path) -> Result<(), String> {
-    write_image_clipboard(png, path, rgba_to_dib_bytes(img))
+    write_image_clipboard(png, path, rgba_to_dib_bytes(img), true)
 }
 
 /// 同一剪贴板会话写入所有格式，沿用原有重试和内存所有权处理。
 #[cfg(target_os = "windows")]
-fn write_image_clipboard(png: &[u8], path: &Path, dib: Option<Vec<u8>>) -> Result<(), String> {
+fn screenshot_marker(is_capture: bool) -> Option<&'static [u8]> {
+    is_capture.then_some(&[1][..])
+}
+
+#[cfg(target_os = "windows")]
+fn write_image_clipboard(
+    png: &[u8],
+    path: &Path,
+    dib: Option<Vec<u8>>,
+    is_capture: bool,
+) -> Result<(), String> {
     use windows::Win32::System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW},
         Ole::{CF_DIB, CF_HDROP},
@@ -257,6 +267,16 @@ fn write_image_clipboard(png: &[u8], path: &Path, dib: Option<Vec<u8>>) -> Resul
         }
         // HDROP：资源管理器认它，直接粘贴为文件。
         set_clipboard_bytes(&hdrop, CF_HDROP.0 as u32)?;
+        // The marker supplements standard formats and is never emitted by viewer/file copy.
+        // It carries no paths, image data or identifiers. Do not fail the screenshot if this
+        // optional integration format cannot be published.
+        if let Some(marker) = screenshot_marker(is_capture) {
+            let format =
+                unsafe { RegisterClipboardFormatW(windows::core::w!("Rivix.Screenshot.v1")) };
+            if format != 0 {
+                let _ = set_clipboard_bytes(marker, format);
+            }
+        }
         Ok(())
     })();
     let _ = unsafe { CloseClipboard() };
@@ -1421,6 +1441,12 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     //! 导出模块单测：用合成底图覆盖全部标注类型，保证栅格化不 panic。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn screenshot_marker_is_only_for_captures() {
+        assert_eq!(super::screenshot_marker(true), Some(&[1][..]));
+        assert_eq!(super::screenshot_marker(false), None);
+    }
 
     use super::*;
 

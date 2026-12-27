@@ -164,18 +164,18 @@ impl PinnedImage {
                         .and_then(|pixels| crate::export::png_bytes(&pixels))
                 })
                 .await;
-            cx.update(|cx| {
-                let message = match png {
-                    Some(png) => match crate::export::copy_png_to_clipboard(cx, &png) {
-                        Ok(()) => {
-                            crate::feedback::completed();
-                            tr("shot.copied")
-                        }
-                        Err(error) => tr_fmt("shot.copy_failed", &[("error", &error)]),
-                    },
-                    None => tr("pin.copy_failed"),
-                };
-                crate::toast::show(cx, message);
+            cx.update(|cx| match png {
+                Some(png) => match crate::export::copy_png_to_clipboard(cx, &png) {
+                    Ok(()) => {
+                        crate::feedback::completed();
+                        crate::toast::show(cx, tr("shot.copied"));
+                    }
+                    Err(error) => crate::toast::show_important(
+                        cx,
+                        tr_fmt("shot.copy_failed", &[("error", &error)]),
+                    ),
+                },
+                None => crate::toast::show_important(cx, tr("pin.copy_failed")),
             });
         })
         .detach();

@@ -1100,6 +1100,20 @@ fn builtin(lang: &Lang, key: &str) -> Option<&'static str> {
                 "When off, a short toast reports the result; annotate later via the tray menu"
             }
         }
+        "behavior.toasts.title" => {
+            if zh {
+                "显示操作提示"
+            } else {
+                "Show operation notifications"
+            }
+        }
+        "behavior.toasts.note" => {
+            if zh {
+                "关闭后不再弹出普通提示，不影响剪贴板及 Smoooth Dock 提醒；错误仍会提示"
+            } else {
+                "Hide routine toasts without changing clipboard behavior or Smoooth Dock notifications; errors remain visible"
+            }
+        }
         "behavior.on" => {
             if zh {
                 "已开启"

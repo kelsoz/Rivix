@@ -42,6 +42,8 @@ pub struct AppConfig {
     pub record: RecordBehavior,
     /// 是否启用深色模式；`None` 表示使用默认深色模式。
     pub dark_mode: Option<bool>,
+    /// 是否显示望川自身的普通操作提示（不影响剪贴板或错误提醒）。
+    pub show_toasts: bool,
 }
 
 impl Default for AppConfig {
@@ -55,6 +57,7 @@ impl Default for AppConfig {
             shot: ShotBehavior::default(),
             record: RecordBehavior::default(),
             dark_mode: None,
+            show_toasts: true,
         }
     }
 }
@@ -268,6 +271,18 @@ mod tests {
         assert!(cfg.shot.auto_copy);
         assert!(!cfg.shot.open_editor);
         assert!(cfg.dark_mode.is_none());
+        assert!(cfg.show_toasts);
+    }
+
+    #[test]
+    fn toast_preference_is_backward_compatible() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.show_toasts);
+        let disabled: AppConfig = serde_json::from_str(r#"{"show_toasts":false}"#).unwrap();
+        assert!(!disabled.show_toasts);
+        let roundtrip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!roundtrip.show_toasts);
     }
 
     /// JSON 往返：写入后读回，字段与类型保持一致。

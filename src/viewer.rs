@@ -1067,7 +1067,7 @@ impl ImageViewer {
                         }
                     });
                     if copied.is_err() {
-                        crate::toast::show(cx, message);
+                        crate::toast::show_important(cx, message);
                     }
                 });
             })

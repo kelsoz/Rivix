@@ -4646,8 +4646,6 @@ dependencies = [
 [[package]]
 name = "rgpui-windows"
 version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b62abcc2ce9cfdfc70a80429e9e238371a2fbe36b7b9038d5a3ac522f27246f4"
 dependencies = [
  "accesskit",
  "accesskit_windows",

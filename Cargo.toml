@@ -7,6 +7,7 @@ license = "Apache-2.0"
 # 固定本地小补丁：Windows 捕获不包含鼠标，避免冻结帧残留指针。
 [patch.crates-io]
 scap-rs = { path = "vendor/scap-rs" }
+rgpui-windows = { path = "vendor/rgpui-windows" }
 
 [dependencies]
 # UI 框架：截图冻结帧推流（screen-capture 特性）与全部窗口能力。

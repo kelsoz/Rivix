@@ -422,6 +422,7 @@ pub fn finish_capture(
     };
     #[cfg(not(target_os = "macos"))]
     let copied = capture.copied;
+    let copy_failed = copied.is_err();
     let note = match copied {
         Ok(true) => tr("shot.copied"),
         Ok(false) => tr("shot.not_saved"),
@@ -434,6 +435,8 @@ pub fn finish_capture(
     state.last_preview = Some(preview.clone());
     if load_open_editor() {
         open_viewer(cx.entity(), cx, preview.clone());
+    } else if copy_failed {
+        toast::show_important(cx, note.clone());
     } else {
         toast::show(cx, note.clone());
     }
@@ -550,6 +553,7 @@ pub struct RivixApp {
     save_dir: PathBuf,
     /// 截图后是否打开标注编辑窗（所有截图默认永久自动复制）。
     pub(crate) open_editor: bool,
+    show_toasts: bool,
     /// 最近一张截图（供托盘「编辑最近一张」与贴图复用）。
     last_preview: Option<PreviewImage>,
     /// 最近保存的文件记录。
@@ -594,6 +598,7 @@ impl RivixApp {
             settings_tab: SettingsTab::default(),
             save_dir: load_save_dir(),
             open_editor: load_open_editor(),
+            show_toasts: cfg.show_toasts,
             last_preview: None,
             recents: Vec::new(),
             autostart: autostart::is_enabled(),
@@ -711,6 +716,12 @@ impl RivixApp {
             ],
         );
         self.set_status(&msg, cx);
+    }
+
+    fn toggle_toasts(&mut self, cx: &mut Context<Self>) {
+        self.show_toasts = !self.show_toasts;
+        config::update(|cfg| cfg.show_toasts = self.show_toasts);
+        cx.notify();
     }
 
     /// 选择默认截图保存目录。
@@ -1147,6 +1158,43 @@ impl RivixApp {
                                     .color(rgb(p.primary))
                                     .on_change(move |_, _, cx| {
                                         v.update(cx, |this, cx| this.toggle_open_editor(cx));
+                                    })
+                            }),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(p.border)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.selected_text))
+                                            .child(tr("behavior.toasts.title")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(tr("behavior.toasts.note")),
+                                    ),
+                            )
+                            .child({
+                                let v = view.clone();
+                                Switch::new("rivix-switch-toasts")
+                                    .checked(self.show_toasts)
+                                    .color(rgb(p.primary))
+                                    .on_change(move |_, _, cx| {
+                                        v.update(cx, |this, cx| this.toggle_toasts(cx));
                                     })
                             }),
                     )

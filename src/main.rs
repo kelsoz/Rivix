@@ -4,6 +4,8 @@
 mod app;
 mod autostart;
 mod capture;
+#[cfg(windows)]
+mod capture_request;
 mod cli;
 mod config;
 mod export;
@@ -45,16 +47,27 @@ fn main() {
         std::process::exit(code);
     }
     // CLI 早分发：不进 rgpui 事件循环，也不受单例守卫限制（允许与托盘进程并存）。
-    if cli::is_cli_invocation() {
+    #[cfg(windows)]
+    let capture_ui = capture_request::is_invocation(std::env::args_os().skip(1));
+    #[cfg(not(windows))]
+    let capture_ui = false;
+    if !capture_ui && cli::is_cli_invocation() {
         std::process::exit(cli::run_cli());
     }
     // 单例守卫：已有实例在跑（托盘常驻）则直接退出，避免热键冲突与重复托盘图标。
     // 守卫必须存活整个进程期，故意泄漏持有到进程结束。
     let Ok(_guard) = rgpui::SingleInstance::acquire("rivix") else {
+        #[cfg(windows)]
+        if capture_ui {
+            if let Err(error) = capture_request::publish() {
+                eprintln!("Rivix capture request failed: {error}");
+                std::process::exit(2);
+            }
+        }
         return;
     };
     std::mem::forget(_guard);
-    application().run(|cx: &mut App| {
+    application().run(move |cx: &mut App| {
         // 初始化主题与内置组件（HotkeyInput / Input 等依赖它）。
         rgpui::init_all(cx);
         app::apply_theme(cx);
@@ -163,6 +176,26 @@ fn main() {
         if !boot_errors.is_empty() {
             let err_msg = boot_errors.join("; ");
             main.update(cx, |view, cx| view.set_status(&err_msg, cx));
+        }
+        // Keep the main window hidden; use the exact same action as the region hotkey.
+        #[cfg(windows)]
+        if let Ok(marker) = capture_request::request_path() {
+            let ipc_main = main.clone();
+            cx.spawn(async move |cx| {
+                let mut capture_on_start = capture_ui;
+                loop {
+                    let requested = capture_request::take(&marker).unwrap_or(false);
+                    if std::mem::take(&mut capture_on_start) || requested {
+                        cx.update(|cx| {
+                            tray::trigger_capture(cx, main_win, ipc_main.clone(), false)
+                        });
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                }
+            })
+            .detach();
         }
         cx.on_global_hotkey(move |id, cx| {
             crate::capture::cap_log(&format!("全局热键触发：{id}"));

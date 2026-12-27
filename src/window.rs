@@ -422,8 +422,8 @@ mod imp {
         Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         System::Threading::GetCurrentProcessId,
         UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindowVisible,
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_NOACTIVATE,
         },
     };
     use windows::core::BOOL;
@@ -485,6 +485,20 @@ mod imp {
         Some(rect)
     }
 
+    /// Smoooth 的无焦点交互 HWND 覆盖整屏，只有岛本身可点击，不能作为窗口截图目标。
+    fn is_dock_overlay(hwnd: HWND) -> bool {
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        if len <= 0 {
+            return false;
+        }
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        super::exclude_dock_overlay(
+            &String::from_utf16_lossy(&class[..len as usize]),
+            style & WS_EX_NOACTIVATE.0 != 0,
+        )
+    }
+
     pub fn list_windows() -> Vec<CaptureWindow> {
         // 先拿全量句柄，再逐个过滤（过滤条件多，EnumWindows 回调里只收集）。
         let mut hwnds: Vec<HWND> = Vec::new();
@@ -510,7 +524,7 @@ mod imp {
             // 排除自身进程：截图浮层 / 预览 / 设置窗口不参与拾取。
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            if pid == own_pid {
+            if pid == own_pid || is_dock_overlay(hwnd) {
                 continue;
             }
             // 可见矩形走 DWM 扩展帧边界，不含不可见阴影边框。
@@ -535,6 +549,14 @@ mod imp {
     }
 }
 
+/// 只过滤 Dock 的非激活浮层；同窗口类的正常设置窗仍可拾取。
+#[cfg(any(windows, test))]
+fn exclude_dock_overlay(class: &str, no_activate: bool) -> bool {
+    no_activate
+        && (class.eq_ignore_ascii_case("SmoothShell")
+            || class.eq_ignore_ascii_case("SmoothShellHost"))
+}
+
 /// 非 Windows 平台：暂不支持窗口枚举，返回空列表。
 #[cfg(not(target_os = "windows"))]
 mod imp {
@@ -550,6 +572,14 @@ mod tests {
     //! 窗口模块单测：矩形几何纯逻辑（枚举依赖系统，不进单测）。
 
     use super::*;
+
+    #[test]
+    fn dock_overlay_does_not_mask_real_windows() {
+        assert!(exclude_dock_overlay("SmoothShell", true));
+        assert!(exclude_dock_overlay("SmoothShellHost", true));
+        assert!(!exclude_dock_overlay("SmoothShell", false));
+        assert!(!exclude_dock_overlay("Chrome_WidgetWin_1", true));
+    }
 
     /// 包含判定与宽高钳制断言。
     #[test]

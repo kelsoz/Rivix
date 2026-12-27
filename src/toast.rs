@@ -102,6 +102,13 @@ fn motion(phase: f32) -> (f32, f32) {
 /// # 参数
 /// - `title`: 主行文案。
 pub(crate) fn show(cx: &mut App, title: String) {
+    if crate::config::load().show_toasts {
+        show_important(cx, title);
+    }
+}
+
+/// 错误和重要警告不能因关闭普通提示而静默丢失。
+pub(crate) fn show_important(cx: &mut App, title: String) {
     let (x, y) = toast_pos(cx);
     let opened = cx.open_window(
         WindowOptions {

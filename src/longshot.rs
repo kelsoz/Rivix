@@ -386,7 +386,7 @@ async fn run_session<E>(
                     if limited {
                         let message = "长截图已达到容量边界，已保留捕获内容；后续内容请分段截取";
                         state.set_status(message, cx);
-                        crate::toast::show(cx, message.to_string());
+                        crate::toast::show_important(cx, message.to_string());
                     }
                 }
                 Err(error) => state.set_status(&tr_fmt("long.failed", &[("error", &error)]), cx),
@@ -413,7 +413,7 @@ async fn fail_session(main: &Entity<RivixApp>, message: String, cx: &mut rgpui::
         main.update(cx, |state, cx| {
             state.capturing = false;
             state.set_status(&message, cx);
-            crate::toast::show(cx, message.to_string());
+            crate::toast::show_important(cx, message.to_string());
         });
     });
 }

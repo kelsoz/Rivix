@@ -369,7 +369,7 @@ fn finish_cancelled(main: &rgpui::Entity<RivixApp>, out_path: Option<&Path>, cx:
     {
         let msg = tr_fmt("rec.failed", &[("msg", &e.to_string())]);
         main.update(cx, |state, cx| state.set_status(&msg, cx));
-        toast::show(cx, msg);
+        toast::show_important(cx, msg);
         return;
     }
     let msg = tr("rec.cancelled");
@@ -531,7 +531,7 @@ pub fn start_recording(
                         cleanup_session(cx);
                         let msg = tr("cap.no_source");
                         main.update(cx, |state, cx| state.set_status(&msg, cx));
-                        toast::show(cx, msg);
+                        toast::show_important(cx, msg);
                     });
                     return;
                 }
@@ -584,7 +584,7 @@ pub fn start_recording(
                     cleanup_session(cx);
                     let msg = tr_fmt("rec.failed", &[("msg", "stream start failed")]);
                     main.update(cx, |state, cx| state.set_status(&msg, cx));
-                    toast::show(cx, msg);
+                    toast::show_important(cx, msg);
                 });
                 return;
             }
@@ -629,6 +629,7 @@ pub fn start_recording(
             match result {
                 Ok(outcome) => {
                     feedback::completed();
+                    let important = outcome.data_error.is_some();
                     let msg = if let Some(err) = outcome.data_error {
                         tr_fmt("rec.data_failed", &[("msg", &err)])
                     } else if outcome.data_saved {
@@ -639,7 +640,11 @@ pub fn start_recording(
                     main.update(cx, |state, cx| {
                         state.set_status(&msg, cx);
                     });
-                    toast::show(cx, msg);
+                    if important {
+                        toast::show_important(cx, msg);
+                    } else {
+                        toast::show(cx, msg);
+                    }
                 }
                 Err(err) => {
                     // 仅当文件为空或未产生有效片段时才删除；若已录有内容则保留以防丢片。
@@ -650,7 +655,7 @@ pub fn start_recording(
                     main.update(cx, |state, cx| {
                         state.set_status(&msg, cx);
                     });
-                    toast::show(cx, msg);
+                    toast::show_important(cx, msg);
                 }
             }
         });

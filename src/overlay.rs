@@ -948,7 +948,7 @@ impl SelectView {
                         cap_log(&format!("录屏启动失败：{err}"));
                         let msg = tr_fmt("rec.failed", &[("msg", &err)]);
                         state.set_status(&msg, cx);
-                        crate::toast::show(cx, msg);
+                        crate::toast::show_important(cx, msg);
                     }
                 });
             })
@@ -1303,6 +1303,7 @@ impl SelectView {
                 // 主窗口常驻托盘，浮层关闭后仍能接收结果；OCR 结束前阻止重复截图。
                 let _ = weak.update(cx, |state, cx| {
                     state.capturing = false;
+                    let important = !matches!(&result, Ok(text) if !text.is_empty());
                     let message = match result {
                         Ok(text) if !text.is_empty() => {
                             cx.write_to_clipboard(rgpui::ClipboardItem::new_string(text));
@@ -1313,7 +1314,11 @@ impl SelectView {
                         Err(error) => tr_fmt("viewer.ocr_fail", &[("error", &error.to_string())]),
                     };
                     state.set_status(&message, cx);
-                    crate::toast::show(cx, message);
+                    if important {
+                        crate::toast::show_important(cx, message);
+                    } else {
+                        crate::toast::show(cx, message);
+                    }
                 });
             })
             .detach();
@@ -1358,7 +1363,7 @@ impl SelectView {
                     if let Err(error) = crate::pin::open(image, Some(position), sx, cx) {
                         let message = tr_fmt("pin.failed", &[("error", &error)]);
                         state.set_status(&message, cx);
-                        crate::toast::show(cx, message);
+                        crate::toast::show_important(cx, message);
                     }
                 });
             })
@@ -1409,7 +1414,7 @@ impl SelectView {
                 state.capturing = false;
                 let message = tr_fmt("long.failed", &[("error", &error)]);
                 state.set_status(&message, cx);
-                crate::toast::show(cx, message);
+                crate::toast::show_important(cx, message);
             }
         });
         cx.refresh_windows();
