@@ -92,24 +92,26 @@ fn dock_send(bytes: &[u8]) -> bool {
                 Foundation::{LPARAM, WPARAM},
                 System::DataExchange::COPYDATASTRUCT,
                 UI::WindowsAndMessaging::{
-                    FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
+                    FindWindowExW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
                 },
             },
-            core::{HSTRING, w},
+            core::{HSTRING, PCWSTR, w},
         };
 
-        let home = std::env::var_os("SMOOTH_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|p| std::path::PathBuf::from(p).join("Smoooth Dock"))
-            });
-        let Some(home) = home else { return false };
+        // 显式指定 SMOOTH_HOME 时严格匹配该配置，避免测试实例收到其他配置的通知。
+        // 日常便携版不再依赖 AppData 路径；只存在一个协议窗口时才自动发现。
+        let home = std::env::var_os("SMOOTH_HOME").map(HSTRING::from);
+        let title = home
+            .as_ref()
+            .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr()));
         unsafe {
-            let Ok(host) = FindWindowW(w!("SmoothShellHost"), &HSTRING::from(home.as_os_str()))
-            else {
+            let Ok(host) = FindWindowExW(None, None, w!("SmoothShellHost"), title) else {
                 return false;
             };
+            // 多个实例时拒绝猜测，交回原有的本地提示；不广播 OCR 摘要。
+            if FindWindowExW(None, Some(host), w!("SmoothShellHost"), title).is_ok() {
+                return false;
+            }
             let data = COPYDATASTRUCT {
                 dwData: 0x53444b31,
                 cbData: bytes.len() as u32,
@@ -160,6 +162,14 @@ mod tests {
         assert_eq!(fields, ["notice", "success", "OCR", "文字已复制到剪贴板"]);
         assert!(super::dock_notice_payload("", "ok").is_none());
         assert!(super::dock_notice_payload("OCR", &"a".repeat(321)).is_none());
+    }
+
+    // 手动集成测试：实际发一条不含私人内容的通知，验证便携版协议的确认回执。
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "需要运行 Smoooth Dock，会弹出测试通知"]
+    fn dock_live_notice() {
+        assert!(super::dock_success("OCR", "望川通知连接测试"));
     }
 
     #[test]
