@@ -66,6 +66,7 @@ struct CaptureTarget {
     /// 显示器逻辑边界（浮层窗口定位用）。
     display_bounds: Bounds<Pixels>,
     /// 对应的系统捕获源。
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     source: Rc<dyn ScreenCaptureSource>,
 }
 
@@ -342,7 +343,127 @@ async fn capture_displays(
     Some(frames)
 }
 
+/// Windows 下将 rgpui DisplayId 映射到 scap-rs 的物理显示器目标（优先精确匹配 HMONITOR）。
+#[cfg(target_os = "windows")]
+pub(crate) fn find_scap_display(display_id: Option<DisplayId>) -> Option<scap_rs::Target> {
+    if let Some(id) = display_id {
+        let raw: u64 = id.into();
+        if let Ok(targets) = scap_rs::get_all_targets() {
+            for target in targets {
+                if let scap_rs::Target::Display(disp) = &target {
+                    let hmon = disp.raw_handle.0 as usize as u64;
+                    if hmon == raw || (raw > u32::MAX as u64 && raw as u32 == disp.id) {
+                        return Some(target);
+                    }
+                }
+            }
+        }
+    }
+    scap_rs::get_main_display()
+        .ok()
+        .map(scap_rs::Target::Display)
+}
+
+/// 将 scap-rs 帧直接转为 RgbaImage（RGBx 零通道交换，BGRA 原地交换 R/B，不额外复制）。
+#[cfg(target_os = "windows")]
+pub(crate) fn scap_frame_to_rgba(frame: scap_rs::frame::Frame) -> Option<image::RgbaImage> {
+    match frame {
+        scap_rs::frame::Frame::RGBx(f) => {
+            let (w, h) = (u32::try_from(f.width).ok()?, u32::try_from(f.height).ok()?);
+            image::RgbaImage::from_raw(w, h, f.data)
+        }
+        scap_rs::frame::Frame::BGRA(mut f) => {
+            let (w, h) = (u32::try_from(f.width).ok()?, u32::try_from(f.height).ok()?);
+            for px in f.data.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            image::RgbaImage::from_raw(w, h, f.data)
+        }
+        _ => None,
+    }
+}
+
 /// 捕获单个显示器源的首帧。
+#[cfg(target_os = "windows")]
+async fn capture_target(
+    target: &CaptureTarget,
+    index: usize,
+    _foreground: &rgpui::ForegroundExecutor,
+) -> Result<CapturedFrame, CaptureFailure> {
+    let scap_target = find_scap_display(target.display_id);
+    let display_bounds = target.display_bounds;
+    let display_id = target.display_id;
+    let (deliver, receive) = first_frames::first_frame();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    std::thread::spawn(move || {
+        let options = scap_rs::capturer::Options {
+            fps: 60,
+            show_cursor: false,
+            show_highlight: false,
+            target: scap_target,
+            crop_area: None,
+            output_type: scap_rs::frame::FrameType::RGB,
+            output_resolution: scap_rs::capturer::Resolution::Captured,
+            excluded_targets: None,
+        };
+        let control = scap_rs::capturer::StreamControl {
+            crop_px: None,
+            stop: Some(stop_worker.clone()),
+            paused: None,
+            min_interval: None,
+            single_frame: true,
+            delivery: scap_rs::capturer::DeliveryPolicy::LatestOnly,
+        };
+        let Ok(mut capturer) = scap_rs::capturer::Capturer::build_with_control(options, control)
+        else {
+            let _ = start_tx.send(false);
+            return;
+        };
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capturer.start_capture();
+        }));
+        if started.is_err() {
+            let _ = start_tx.send(false);
+            return;
+        }
+        let _ = start_tx.send(true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stop_worker.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            match capturer.get_next_frame_timeout(std::time::Duration::from_millis(50)) {
+                Ok(frame) => {
+                    if let Some(rgba) = scap_frame_to_rgba(frame) {
+                        let render = render_frame(&rgba);
+                        deliver((rgba, render));
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        stop_worker.store(true, Ordering::Relaxed);
+        drop(capturer);
+    });
+    if !start_rx.recv().unwrap_or(false) {
+        return Err(CaptureFailure::StreamStart);
+    }
+    let (rgba, frame_image) = receive.await;
+    stop.store(true, Ordering::Relaxed);
+    cap_log(&format!("屏 {index} 内存首帧就绪"));
+    Ok(CapturedFrame {
+        img_w: rgba.width(),
+        img_h: rgba.height(),
+        pixels: Arc::new(rgba),
+        display_bounds,
+        display_id,
+        frame_image,
+    })
+}
+
+/// 捕获单个显示器源的首帧。
+#[cfg(not(target_os = "windows"))]
 async fn capture_target(
     target: &CaptureTarget,
     index: usize,
@@ -565,7 +686,7 @@ fn sources_result_desc(
 }
 
 /// 直接从原始 RGBA 生成渲染用 BGRA，避免 PNG 编码与解码往返。
-fn render_frame(rgba: &image::RgbaImage) -> Arc<rgpui::RenderImage> {
+pub(crate) fn render_frame(rgba: &image::RgbaImage) -> Arc<rgpui::RenderImage> {
     let mut pixels = rgba.clone();
     for pixel in pixels.as_flat_samples_mut().samples.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);

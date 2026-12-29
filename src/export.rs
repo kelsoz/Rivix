@@ -39,13 +39,26 @@ pub fn render_export(
     let y1 = (sel.y + sel.h).clamp(1.0, bh) as u32;
     let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
 
-    // 先裁出底图，后续绘制全部换算到裁剪后的局部坐标。
-    let cropped = image::imageops::crop_imm(base, x0, y0, x1 - x0, y1 - y0).to_image();
-    let mut out = cropped;
+    // 先裁出底图（全图导出直接 clone 避免逐行拷贝），后续绘制全部换算到裁剪后的局部坐标。
+    let mut out = if x0 == 0 && y0 == 0 && x1 == base.width() && y1 == base.height() {
+        base.clone()
+    } else {
+        image::imageops::crop_imm(base, x0, y0, x1 - x0, y1 - y0).to_image()
+    };
     let clip = PixelRect::new(0.0, 0.0, (x1 - x0) as f32, (y1 - y0) as f32);
+    let mut font_cache: std::collections::HashMap<String, Option<FontVec>> =
+        std::collections::HashMap::new();
 
     for shape in shapes {
-        draw_shape(&mut out, shape, x0 as f32, y0 as f32, &clip, font);
+        draw_shape(
+            &mut out,
+            shape,
+            x0 as f32,
+            y0 as f32,
+            &clip,
+            font,
+            &mut font_cache,
+        );
     }
     out
 }
@@ -201,8 +214,19 @@ fn set_clipboard_bytes(data: &[u8], format: u32) -> Result<(), String> {
 /// 一次只能二选一；此处直接调系统剪贴板 API，在同一次 `EmptyClipboard` 会话里
 /// 同时写入 PNG / DIB / HDROP 三种格式，两类粘贴目标各取所需。
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn copy_image_and_file_to_clipboard(png: &[u8], path: &Path) -> Result<(), String> {
     write_image_clipboard(png, path, png_to_dib_bytes(png), false)
+}
+
+/// 编辑器复制入口：直接复用内存中的 RGBA 像素生成 DIB，避免刚编码的 PNG 再解码回像素。
+#[cfg(target_os = "windows")]
+pub fn copy_rgba_and_file_to_clipboard(
+    png: &[u8],
+    img: &RgbaImage,
+    path: &Path,
+) -> Result<(), String> {
+    write_image_clipboard(png, path, rgba_to_dib_bytes(img), false)
 }
 
 /// 截图专用复制入口，复用内存中的 RGBA，保留 PNG、DIB 与文件三种格式。
@@ -288,7 +312,17 @@ fn write_image_clipboard(
 
 /// 把 PNG 图片与图片文件同时写入剪贴板，非 Windows 平台暂时回退为不支持。
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn copy_image_and_file_to_clipboard(_png: &[u8], _path: &Path) -> Result<(), String> {
+    Err(tr("export.unsupported"))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn copy_rgba_and_file_to_clipboard(
+    _png: &[u8],
+    _img: &RgbaImage,
+    _path: &Path,
+) -> Result<(), String> {
     Err(tr("export.unsupported"))
 }
 
@@ -726,6 +760,7 @@ fn draw_shape(
     off_y: f32,
     clip: &PixelRect,
     font: &Option<FontVec>,
+    font_cache: &mut std::collections::HashMap<String, Option<FontVec>>,
 ) {
     // 局部换算小工具：全图坐标减去裁剪原点。
     let local = |x: f32, y: f32| (x - off_x, y - off_y);
@@ -831,10 +866,13 @@ fn draw_shape(
             stroke_color,
             stroke_width,
         } => {
-            let custom_font = font_family
-                .as_deref()
-                .and_then(|f| load_font_for_family(Some(f)));
-            let active_font = custom_font.as_ref().or(font.as_ref());
+            let custom_font = font_family.as_deref().and_then(|f| {
+                font_cache
+                    .entry(f.to_string())
+                    .or_insert_with(|| load_font_for_family(Some(f)))
+                    .as_ref()
+            });
+            let active_font = custom_font.or(font.as_ref());
             // 无字体时跳过，保证“至少能导出底图 + 图形”。
             if let Some(font) = active_font {
                 let bg_fill = if *bg { Some(*bg_color) } else { None };
@@ -910,24 +948,96 @@ fn blend_px(img: &mut RgbaImage, x: i32, y: i32, src: AnnoColor, clip: &PixelRec
     );
 }
 
-/// 实心圆印章（粗线条的笔触基本单元）。
+/// 实心圆印章（提前与裁剪区求交 + 圆形扫描线直接写入，不透明色跳过浮点混合）。
 fn stamp(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, color: AnnoColor, clip: &PixelRect) {
+    if color.3 == 0 {
+        return;
+    }
     // 半径小于 1 时退化为单像素，避免细线断裂。
     if r < 1.0 {
         blend_px(img, cx.round() as i32, cy.round() as i32, color, clip);
         return;
     }
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let clip_x0 = (clip.x as i32).max(0);
+    let clip_y0 = (clip.y as i32).max(0);
+    let clip_x1 = ((clip.x + clip.w) as i32).min(img_w) - 1;
+    let clip_y1 = ((clip.y + clip.h) as i32).min(img_h) - 1;
+    if clip_x0 > clip_x1 || clip_y0 > clip_y1 {
+        return;
+    }
+    let y0 = ((cy - r).floor() as i32).max(clip_y0);
+    let y1 = ((cy + r).ceil() as i32).min(clip_y1);
+    if y0 > y1 {
+        return;
+    }
     let r2 = r * r;
-    let x0 = (cx - r).floor() as i32;
-    let x1 = (cx + r).ceil() as i32;
-    let y0 = (cy - r).floor() as i32;
-    let y1 = (cy + r).ceil() as i32;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let dx = x as f32 - cx;
+    let stride = img.width() as usize * 4;
+    let raw: &mut [u8] = img.as_mut();
+    if color.3 == 255 {
+        let px = [color.0, color.1, color.2, 255];
+        for y in y0..=y1 {
             let dy = y as f32 - cy;
-            if dx * dx + dy * dy <= r2 {
-                blend_px(img, x, y, color, clip);
+            let rem = r2 - dy * dy;
+            if rem < 0.0 {
+                continue;
+            }
+            let dx_max = rem.sqrt();
+            let mut sx0 = ((cx - dx_max).ceil() as i32).max(clip_x0);
+            let mut sx1 = ((cx + dx_max).floor() as i32).min(clip_x1);
+            while sx0 > clip_x0 && (sx0 as f32 - 1.0 - cx).powi(2) + dy * dy <= r2 {
+                sx0 -= 1;
+            }
+            while sx1 < clip_x1 && (sx1 as f32 + 1.0 - cx).powi(2) + dy * dy <= r2 {
+                sx1 += 1;
+            }
+            if sx0 > sx1 {
+                continue;
+            }
+            let row = &mut raw[y as usize * stride + sx0 as usize * 4
+                ..y as usize * stride + (sx1 as usize + 1) * 4];
+            for dst in row.as_chunks_mut::<4>().0 {
+                *dst = px;
+            }
+        }
+    } else {
+        let sa = color.3 as f32 / 255.0;
+        let inv_sa = 1.0 - sa;
+        let sr = color.0 as f32 * sa;
+        let sg = color.1 as f32 * sa;
+        let sb = color.2 as f32 * sa;
+        for y in y0..=y1 {
+            let dy = y as f32 - cy;
+            let rem = r2 - dy * dy;
+            if rem < 0.0 {
+                continue;
+            }
+            let dx_max = rem.sqrt();
+            let mut sx0 = ((cx - dx_max).ceil() as i32).max(clip_x0);
+            let mut sx1 = ((cx + dx_max).floor() as i32).min(clip_x1);
+            while sx0 > clip_x0 && (sx0 as f32 - 1.0 - cx).powi(2) + dy * dy <= r2 {
+                sx0 -= 1;
+            }
+            while sx1 < clip_x1 && (sx1 as f32 + 1.0 - cx).powi(2) + dy * dy <= r2 {
+                sx1 += 1;
+            }
+            if sx0 > sx1 {
+                continue;
+            }
+            let row = &mut raw[y as usize * stride + sx0 as usize * 4
+                ..y as usize * stride + (sx1 as usize + 1) * 4];
+            for dst in row.as_chunks_mut::<4>().0 {
+                let da = dst[3] as f32 / 255.0;
+                let da_inv = da * inv_sa;
+                let out_a = sa + da_inv;
+                if out_a > 0.0 {
+                    let inv_out = 1.0 / out_a;
+                    dst[0] = ((sr + dst[0] as f32 * da_inv) * inv_out) as u8;
+                    dst[1] = ((sg + dst[1] as f32 * da_inv) * inv_out) as u8;
+                    dst[2] = ((sb + dst[2] as f32 * da_inv) * inv_out) as u8;
+                    dst[3] = (out_a * 255.0) as u8;
+                }
             }
         }
     }
@@ -944,23 +1054,29 @@ fn stroke_polyline(
     if pts.is_empty() {
         return;
     }
+    let radius = width / 2.0;
     if pts.len() == 1 {
-        stamp(img, pts[0].0, pts[0].1, width / 2.0, color, clip);
+        stamp(img, pts[0].0, pts[0].1, radius, color, clip);
         return;
     }
+    // 不透明粗线可按半径比例步进减少重叠印章；半透明笔触保持半像素步进以维持原有叠色观感。
+    let step_px = if color.3 == 255 && radius >= 4.0 {
+        (radius * 0.25).clamp(0.5, 2.0)
+    } else {
+        0.5
+    };
     for pair in pts.windows(2) {
         let (ax, ay) = pair[0];
         let (bx, by) = pair[1];
         let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
-        // 步数按半像素取整，细线不露缝，粗线不浪费。
-        let steps = (dist * 2.0).ceil().max(1.0) as usize;
+        let steps = (dist / step_px).ceil().max(1.0) as usize;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             stamp(
                 img,
                 ax + (bx - ax) * t,
                 ay + (by - ay) * t,
-                width / 2.0,
+                radius,
                 color,
                 clip,
             );
@@ -1610,5 +1726,24 @@ mod tests {
         assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
         // 末尾必须是 UTF-16 双零（4 个零字节）。
         assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod perf_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn scanline_stamp_clips_and_paints_opaque_and_translucent() {
+        let mut img = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 255]));
+        let clip = PixelRect::new(4.0, 4.0, 16.0, 16.0);
+        stamp(&mut img, 4.0, 4.0, 6.0, AnnoColor(255, 0, 0, 255), &clip);
+        assert_eq!(img.get_pixel(4, 4).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(8, 4).0, [255, 0, 0, 255]);
+        assert_eq!(img.get_pixel(3, 4).0, [0, 0, 0, 255]);
+        assert_eq!(img.get_pixel(4, 3).0, [0, 0, 0, 255]);
+        stamp(&mut img, 12.0, 12.0, 4.0, AnnoColor(0, 200, 0, 128), &clip);
+        let p = img.get_pixel(12, 12).0;
+        assert!(p[1] > 80 && p[1] < 120 && p[3] == 255);
     }
 }

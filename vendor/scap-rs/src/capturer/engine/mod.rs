@@ -1,8 +1,6 @@
-use std::sync::mpsc;
-
 use anyhow::Result;
 
-use super::Options;
+use super::{FrameSender, Options, StreamControl};
 use crate::{Target, frame::Frame};
 
 /// macOS 平台引擎模块
@@ -74,12 +72,18 @@ pub struct Engine {
 impl Engine {
     /// 创建新的引擎实例
     /// 根据当前平台初始化对应的捕获器
-    pub fn new(options: &Options, tx: mpsc::Sender<Result<ChannelItem>>) -> Result<Engine> {
+    pub(crate) fn new_with_control(
+        options: &Options,
+        tx: FrameSender,
+        control: StreamControl,
+    ) -> Result<Engine> {
         #[cfg(target_os = "macos")]
         {
-            // 创建错误标志
+            let _ = control;
+            let FrameSender::Unbounded(tx) = tx else {
+                unreachable!()
+            };
             let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            // 创建 macOS 捕获器
             let (mac, target) = mac::create_capturer(options, tx, error_flag.clone());
 
             Ok(Engine {
@@ -92,8 +96,7 @@ impl Engine {
 
         #[cfg(target_os = "windows")]
         {
-            // 创建 Windows 捕获器
-            let (win, target) = win::create_capturer(options, tx);
+            let (win, target) = win::create_capturer(options, tx, control);
             Ok(Engine {
                 win,
                 options: (*options).clone(),
@@ -103,7 +106,10 @@ impl Engine {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            // 创建 Linux 捕获器
+            let _ = control;
+            let FrameSender::Unbounded(tx) = tx else {
+                unreachable!()
+            };
             let linux = linux::create_capturer(options, tx)?;
             let target = linux.imp.target().cloned();
             Ok(Engine {

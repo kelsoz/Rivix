@@ -25,7 +25,7 @@ use crate::{
     app::{PreviewImage, RivixApp, load_save_dir},
     capture::cap_log,
     export::{
-        copy_image_and_file_to_clipboard, copy_png_to_clipboard, load_system_font, png_bytes,
+        copy_png_to_clipboard, copy_rgba_and_file_to_clipboard, load_system_font, png_bytes,
         render_export,
     },
     i18n::{tr, tr_fmt},
@@ -231,7 +231,45 @@ fn viewer_layout(disp_w: f32, disp_h: f32, img_w: u32, img_h: u32) -> (f32, f32,
 /// - `cx`: 调用方上下文（全屏截图与区域浮层各调一次，泛型兼容）。
 /// - `preview`: 要展示的图片（路径 + 原图尺寸）。
 pub fn open_viewer<T: 'static>(main: Entity<RivixApp>, cx: &mut Context<T>, preview: PreviewImage) {
-    // 固定窗口：按显示器算出全幅画布区，图片居中、仅缩小适配。
+    open_viewer_with_pixels(main, cx, preview, None);
+}
+
+/// 打开图片预览窗口；若已持有内存像素则后台仅构建渲染纹理，否则后台解码本地文件后再建窗，避免阻塞 UI 线程。
+pub fn open_viewer_with_pixels<T: 'static>(
+    main: Entity<RivixApp>,
+    cx: &mut Context<T>,
+    preview: PreviewImage,
+    pixels: Option<Arc<RgbaImage>>,
+) {
+    let path = preview.path.clone();
+    cx.spawn(async move |_, cx| {
+        let (base_image, render_image) = cx
+            .background_executor()
+            .spawn(async move {
+                let base = pixels.or_else(|| {
+                    image::open(&path)
+                        .ok()
+                        .map(|img| Arc::new(img.into_rgba8()))
+                });
+                let render = base.as_deref().map(crate::capture::render_frame);
+                (base, render)
+            })
+            .await;
+        cx.update(|cx| {
+            open_viewer_ready(main, cx, preview, base_image, render_image, true);
+        });
+    })
+    .detach();
+}
+
+fn open_viewer_ready(
+    main: Entity<RivixApp>,
+    cx: &mut rgpui::App,
+    preview: PreviewImage,
+    base_image: Option<Arc<RgbaImage>>,
+    render_image: Option<Arc<rgpui::RenderImage>>,
+    set_title: bool,
+) {
     let (disp_w, disp_h) = cx
         .primary_display()
         .map(|d| {
@@ -244,7 +282,6 @@ pub fn open_viewer<T: 'static>(main: Entity<RivixApp>, cx: &mut Context<T>, prev
         "预览窗口打开：img={}x{} area={}x{} fit={fit:.2}",
         preview.w, preview.h, area_w as u32, area_h as u32
     ));
-    // 全幅底层画布，工具箱与属性栏悬浮在其上层。
     let bounds = Bounds::centered(None, size(px(area_w), px(area_h)), cx);
     let opened = cx.open_window(
         viewer_window_options(bounds, &preview),
@@ -255,16 +292,18 @@ pub fn open_viewer<T: 'static>(main: Entity<RivixApp>, cx: &mut Context<T>, prev
                     cx,
                     main.clone(),
                     preview.clone(),
+                    base_image.clone(),
+                    render_image.clone(),
                     fit,
                     area_w,
                     area_h,
                 )
             });
-            // 打开即聚焦，Esc / 快捷键立即可用。
             let handle = view.read(cx).focus_handle.clone();
             window.focus(&handle, cx);
-            window.set_window_title(&tr("viewer.editor_title"));
-            // Alt+F4 与自定义关闭按钮使用同一份复制收尾。
+            if set_title {
+                window.set_window_title(&tr("viewer.editor_title"));
+            }
             guard_viewer_close(window, cx, view.clone());
             view
         },
@@ -360,44 +399,23 @@ pub(crate) fn open_viewer_in_app(
     cx: &mut rgpui::App,
     preview: PreviewImage,
 ) {
-    // 固定窗口布局与 `open_viewer` 一致：窗口跟随显示器，图片居中适配。
-    let (disp_w, disp_h) = cx
-        .primary_display()
-        .map(|d| {
-            let s = d.bounds().size;
-            (s.width.as_f32(), s.height.as_f32())
-        })
-        .unwrap_or((1920.0, 1080.0));
-    let (area_w, area_h, fit) = viewer_layout(disp_w, disp_h, preview.w, preview.h);
-    cap_log(&format!(
-        "预览窗口打开（本地图片）：img={}x{} area={}x{} fit={fit:.2}",
-        preview.w, preview.h, area_w as u32, area_h as u32
-    ));
-    let bounds = Bounds::centered(None, size(px(area_w), px(area_h)), cx);
-    let opened = cx.open_window(
-        viewer_window_options(bounds, &preview),
-        move |window, cx| {
-            let view = cx.new(|cx| {
-                ImageViewer::new(
-                    window,
-                    cx,
-                    main.clone(),
-                    preview.clone(),
-                    fit,
-                    area_w,
-                    area_h,
-                )
-            });
-            let handle = view.read(cx).focus_handle.clone();
-            window.focus(&handle, cx);
-            // 本地图片入口同样拦截系统 X，避免未保存标注被静默丢弃。
-            guard_viewer_close(window, cx, view.clone());
-            view
-        },
-    );
-    if let Err(error) = opened {
-        cap_log(&format!("预览窗口打开失败：{error:?}"));
-    }
+    let path = preview.path.clone();
+    cx.spawn(async move |cx| {
+        let (base_image, render_image) = cx
+            .background_executor()
+            .spawn(async move {
+                let base = image::open(&path)
+                    .ok()
+                    .map(|img| Arc::new(img.into_rgba8()));
+                let render = base.as_deref().map(crate::capture::render_frame);
+                (base, render)
+            })
+            .await;
+        cx.update(|cx| {
+            open_viewer_ready(main, cx, preview, base_image, render_image, false);
+        });
+    })
+    .detach();
 }
 
 /// Ctrl+拖动文字时的临时状态。
@@ -422,8 +440,15 @@ struct ImageViewer {
     main: Entity<RivixApp>,
     /// 展示的图片。
     preview: PreviewImage,
-    /// 预览用底图像素（马赛克实时预览采样用）。
+    /// 预览用底图像素（马赛克实时预览采样与无标注导出复用）。
     base_image: Option<Arc<RgbaImage>>,
+    /// 预构建的 GPU 渲染纹理（与 base_image 共用源数据，避免 img(path) 二次解码）。
+    render_image: Option<Arc<rgpui::RenderImage>>,
+    /// 马赛克预览纹理缓存：按钳制矩形 (x0, y0, x1, y1) 复用，平移/缩放不再逐块画万级 quad。
+    mosaic_cache: std::collections::HashMap<(i32, i32, i32, i32), Arc<rgpui::RenderImage>>,
+    /// 后台手动复制/保存进行中标记，防止连续点击重复提交。
+    copying: bool,
+    saving: bool,
     /// 当前缩放。
     zoom: f32,
     /// 适应窗口的缩放（"适应"按钮恢复用）。
@@ -604,11 +629,14 @@ fn viewer_logo() -> Arc<rgpui::Image> {
 
 impl ImageViewer {
     /// 创建预览视图。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         _window: &mut Window,
         cx: &mut Context<Self>,
         main: Entity<RivixApp>,
         preview: PreviewImage,
+        base_image: Option<Arc<RgbaImage>>,
+        render_image: Option<Arc<rgpui::RenderImage>>,
         fit_zoom: f32,
         area_w: f32,
         area_h: f32,
@@ -723,14 +751,14 @@ impl ImageViewer {
             },
         )
         .detach();
-        // 马赛克预览直接采样底图；读取失败时仍保留导出能力，只是不显示实时像素化预览。
-        let base_image = image::open(&preview.path)
-            .ok()
-            .map(|img| Arc::new(img.into_rgba8()));
         Self {
             main,
             preview,
             base_image,
+            render_image,
+            mosaic_cache: std::collections::HashMap::new(),
+            copying: false,
+            saving: false,
             zoom: fit_zoom,
             fit_zoom,
             area_w,
@@ -1025,8 +1053,8 @@ impl ImageViewer {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let (png, file) = annotation_png(base, &path, &shapes)?;
-                        let copied = copy_image_and_file_to_clipboard(&png, &file);
+                        let (png, rgba, file) = annotation_export(base, &path, &shapes)?;
+                        let copied = copy_rgba_and_file_to_clipboard(&png, &rgba, &file);
                         Ok::<_, String>((png, copied))
                     })
                     .await;
@@ -2699,6 +2727,7 @@ impl ImageViewer {
     }
 
     /// 把底图与全部标注烧录为最终图片。
+    #[allow(dead_code)]
     fn burn_shapes(&mut self) -> Option<RgbaImage> {
         let base = self.base_image.clone().or_else(|| {
             image::open(&self.preview.path)
@@ -2718,131 +2747,150 @@ impl ImageViewer {
         Some(render_export(&base, full, &self.shapes, &self.font))
     }
 
-    /// 复制烧录图到系统剪贴板：图片与文件双格式，Word 粘贴为图片、文件夹粘贴为文件。
+    /// 后台复制烧录图到系统剪贴板（防重复点击，复用内存 RGBA 避免 PNG 二次解码）。
     fn copy_image(&mut self, cx: &mut Context<Self>) {
+        if self.copying || self.closing {
+            return;
+        }
+        self.copying = true;
         let main = self.main.clone();
-        // 先拿到 PNG 字节与对应的文件路径：无标注直接读底图文件，
-        // 有标注则烧录后落到剪贴板缓存文件（HDROP 目标必须是一个真实存在的文件）。
-        let (png, file_path) = if self.shapes.is_empty() {
-            match std::fs::read(&self.preview.path) {
-                Ok(bytes) => (bytes, self.preview.path.clone()),
-                Err(error) => {
-                    let msg = tr_fmt("viewer.copy_read_fail", &[("error", &error.to_string())]);
-                    self.set_viewer_status(&msg, cx);
-                    return;
-                }
-            }
-        } else {
-            let Some(img) = self.burn_shapes() else {
-                self.set_viewer_status(&tr("viewer.export_fail"), cx);
-                return;
-            };
-            let Some(bytes) = png_bytes(&img) else {
-                self.set_viewer_status(&tr("viewer.export_fail"), cx);
-                return;
-            };
-            let path = clipboard_png_path();
-            if let Some(parent) = path.parent()
-                && let Err(error) = std::fs::create_dir_all(parent)
-            {
-                let msg = tr_fmt("viewer.cache_dir_fail", &[("error", &error.to_string())]);
-                self.set_viewer_status(&msg, cx);
-                return;
-            }
-            if let Err(error) = std::fs::write(&path, &bytes) {
-                let msg = tr_fmt("viewer.cache_write_fail", &[("error", &error.to_string())]);
-                self.set_viewer_status(&msg, cx);
-                return;
-            }
-            (bytes, path)
-        };
-
-        // 双格式写入：一次搞定图片粘贴（Word / 画图）与文件粘贴（资源管理器）。
-        match copy_image_and_file_to_clipboard(&png, &file_path) {
-            Ok(()) => {
-                crate::feedback::completed();
-                let msg = tr("viewer.copy_ok");
-                self.set_viewer_status(&msg, cx);
-                main.update(cx, |state, cx| state.set_status(&msg, cx));
-            }
-            Err(file_error) => {
-                // 双格式失败时回退到纯图片复制，保证 Word 粘贴仍可用。
-                match copy_png_to_clipboard(cx, &png) {
-                    Ok(()) => {
+        let base = self.base_image.clone();
+        let path = self.preview.path.clone();
+        let shapes = self.shapes.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (png, rgba, file) = annotation_export(base, &path, &shapes)?;
+                    let copied = copy_rgba_and_file_to_clipboard(&png, &rgba, &file);
+                    Ok::<_, String>((png, copied))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.copying = false;
+                match result {
+                    Ok((_png, Ok(()))) => {
                         crate::feedback::completed();
-                        let msg = tr_fmt(
-                            "viewer.copy_img_only",
-                            &[("error", &file_error.to_string())],
-                        );
-                        self.set_viewer_status(&msg, cx);
+                        let msg = tr("viewer.copy_ok");
+                        this.set_viewer_status(&msg, cx);
                         main.update(cx, |state, cx| state.set_status(&msg, cx));
                     }
+                    Ok((png, Err(file_error))) => {
+                        // 双格式失败时回退到纯图片复制，保证 Word 粘贴仍可用。
+                        match copy_png_to_clipboard(cx, &png) {
+                            Ok(()) => {
+                                crate::feedback::completed();
+                                let msg = tr_fmt(
+                                    "viewer.copy_img_only",
+                                    &[("error", &file_error.to_string())],
+                                );
+                                this.set_viewer_status(&msg, cx);
+                                main.update(cx, |state, cx| state.set_status(&msg, cx));
+                            }
+                            Err(error) => {
+                                let msg =
+                                    tr_fmt("viewer.copy_fail", &[("error", &error.to_string())]);
+                                this.set_viewer_status(&msg, cx);
+                                main.update(cx, |state, cx| state.set_status(&msg, cx));
+                            }
+                        }
+                    }
                     Err(error) => {
-                        let msg = tr_fmt("viewer.copy_fail", &[("error", &error.to_string())]);
-                        self.set_viewer_status(&msg, cx);
-                        main.update(cx, |state, cx| {
-                            state.set_status(&msg, cx);
-                        });
+                        this.set_viewer_status(&error, cx);
+                        main.update(cx, |state, cx| state.set_status(&error, cx));
                     }
                 }
-            }
-        }
-        cx.refresh_windows();
+                cx.refresh_windows();
+            });
+        })
+        .detach();
     }
 
-    /// 保存烧录图到默认保存目录并记入最近文件（结果就近显示在预览底部状态栏）。
-    ///
-    /// # 返回
+    /// 后台保存烧录图到默认保存目录并记入最近文件（防重复点击，不阻塞 UI 线程）。
     fn save_image(&mut self, cx: &mut Context<Self>) -> bool {
-        let main = self.main.clone();
-        // 保存永远另存为带时间戳的新文件，不覆盖原图（截图自动保存的原图同样受保护）。
-        // 目录被用户删掉时尝试重建，重建失败则本次保存会失败并提示（不崩溃）。
-        let dir = load_save_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let dst = dir.join(format!(
-            "rivix-{}.png",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        let saved = if self.shapes.is_empty() {
-            std::fs::copy(&self.preview.path, &dst).is_ok()
-        } else {
-            self.burn_shapes()
-                .and_then(|img| image::DynamicImage::ImageRgba8(img).save(&dst).ok())
-                .is_some()
-        };
-        if saved {
-            crate::feedback::completed();
-            // 状态栏就近显示保存位置，并提供打开文件 / 打开目录快捷入口。
-            let name = dst
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&tr("viewer.image_fallback"))
-                .to_string();
-            self.last_saved = Some(dst.clone());
-            // 保存成功：脏标记清零，关闭确认浮层也不再需要。
-            // 状态栏显示文件名与所在目录名（自定义目录也能一眼看出存哪了）。
-            let loc = dst
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("?");
-            let status_msg = tr_fmt("viewer.saved", &[("name", &name), ("loc", loc)]);
-            self.set_viewer_status(&status_msg, cx);
-            let msg = tr_fmt("viewer.saved_full", &[("path", &dst.display().to_string())]);
-            main.update(cx, |state, cx| {
-                state.push_recent(dst, msg, cx);
-            });
-        } else {
-            self.set_viewer_status(&tr("viewer.save_fail"), cx);
-            main.update(cx, |state, cx| {
-                state.set_status(&tr("viewer.save_fail"), cx);
-            });
+        if self.saving || self.closing {
+            return false;
         }
-        cx.refresh_windows();
-        saved
+        self.saving = true;
+        let main = self.main.clone();
+        let base = self.base_image.clone();
+        let src_path = self.preview.path.clone();
+        let shapes = self.shapes.clone();
+        let dir = load_save_dir();
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let dst = dir.join(format!(
+                        "rivix-{}.png",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    ));
+                    let ok = if shapes.is_empty() {
+                        std::fs::copy(&src_path, &dst).is_ok()
+                    } else {
+                        let base_img = base.or_else(|| {
+                            image::open(&src_path)
+                                .ok()
+                                .map(|img| Arc::new(img.to_rgba8()))
+                        });
+                        if let Some(base_img) = base_img {
+                            let needs_font = shapes
+                                .iter()
+                                .any(|shape| matches!(shape, Shape::Text { .. }));
+                            let font = if needs_font { load_system_font() } else { None };
+                            let full = PixelRect::new(
+                                0.0,
+                                0.0,
+                                base_img.width() as f32,
+                                base_img.height() as f32,
+                            );
+                            let out = render_export(&base_img, full, &shapes, &font);
+                            png_bytes(&out)
+                                .and_then(|bytes| std::fs::write(&dst, bytes).ok())
+                                .is_some()
+                        } else {
+                            false
+                        }
+                    };
+                    ok.then_some(dst)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.saving = false;
+                if let Some(dst) = outcome {
+                    crate::feedback::completed();
+                    let name = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&tr("viewer.image_fallback"))
+                        .to_string();
+                    this.last_saved = Some(dst.clone());
+                    let loc = dst
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?");
+                    let status_msg = tr_fmt("viewer.saved", &[("name", &name), ("loc", loc)]);
+                    this.set_viewer_status(&status_msg, cx);
+                    let msg = tr_fmt("viewer.saved_full", &[("path", &dst.display().to_string())]);
+                    main.update(cx, |state, cx| {
+                        state.push_recent(dst, msg, cx);
+                    });
+                } else {
+                    this.set_viewer_status(&tr("viewer.save_fail"), cx);
+                    main.update(cx, |state, cx| {
+                        state.set_status(&tr("viewer.save_fail"), cx);
+                    });
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+        true
     }
 
     /// 步进调节线宽并同步滑杆位置（− / + 按钮与 [ ] 快捷键共用）。
@@ -3422,16 +3470,28 @@ fn translate_shape_by(shape: &mut Shape, dx: f32, dy: f32) {
     }
 }
 
-/// 后台导出完整原图加标注，缓存文件供系统图片/文件两种粘贴方式使用。
-fn annotation_png(
+/// 后台导出完整原图加标注：同时返回 PNG 字节、内存 RGBA 像素与文件路径，剪贴板 DIB 直接复用 RGBA。
+fn annotation_export(
     base: Option<Arc<RgbaImage>>,
     path: &std::path::Path,
     shapes: &[Shape],
-) -> Result<(Vec<u8>, PathBuf), String> {
+) -> Result<(Vec<u8>, Arc<RgbaImage>, PathBuf), String> {
     let base = match base {
         Some(image) => image,
         None => Arc::new(image::open(path).map_err(|e| e.to_string())?.to_rgba8()),
     };
+    if shapes.is_empty() {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Ok((bytes, base, path.to_path_buf()));
+        }
+        let png = png_bytes(&base).ok_or_else(|| tr("viewer.export_fail"))?;
+        let file = clipboard_png_path();
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&file, &png).map_err(|e| e.to_string())?;
+        return Ok((png, base, file));
+    }
     let needs_font = shapes
         .iter()
         .any(|shape| matches!(shape, Shape::Text { .. }));
@@ -3451,7 +3511,7 @@ fn annotation_png(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(&file, &png).map_err(|e| e.to_string())?;
-    Ok((png, file))
+    Ok((png, Arc::new(image), file))
 }
 
 /// 仅采样截图像素，越界不改变当前绘制颜色。
@@ -3873,29 +3933,99 @@ fn shape_path(shape: &Shape, zoom: f32, origin_x: f32, origin_y: f32) -> Option<
     }
 }
 
-/// 绘制马赛克实时预览：按导出逻辑的 12px 图片块采样底图并平铺到 canvas。
+/// 钳制马赛克矩形到有效底图像素边界，返回 `(x0, y0, x1, y1)`。
+fn mosaic_bounds_key(rect: PixelRect, img_w: u32, img_h: u32) -> Option<(i32, i32, i32, i32)> {
+    let x0 = rect.x.floor().max(0.0) as i32;
+    let y0 = rect.y.floor().max(0.0) as i32;
+    let x1 = (rect.x + rect.w).ceil().min(img_w as f32) as i32;
+    let y1 = (rect.y + rect.h).ceil().min(img_h as f32) as i32;
+    (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+}
+
+/// 将马赛克区域预渲染为一张 BGRA RenderImage，单次绘制替代数万个 12x12 quad。
+fn build_mosaic_render_image(
+    base: &RgbaImage,
+    key: (i32, i32, i32, i32),
+) -> Option<Arc<rgpui::RenderImage>> {
+    const BLOCK: i32 = 12;
+    let (x0, y0, x1, y1) = key;
+    let w = u32::try_from(x1 - x0).ok()?;
+    let h = u32::try_from(y1 - y0).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = RgbaImage::new(w, h);
+    let stride = w as usize * 4;
+    let raw: &mut [u8] = out.as_mut();
+    let mut by = y0;
+    while by < y1 {
+        let block_y1 = (by + BLOCK).min(y1);
+        let mut bx = x0;
+        while bx < x1 {
+            let sample = base.get_pixel(bx as u32, by as u32);
+            // GPUI RenderImage 使用 BGRA 通道顺序。
+            let bgra = [sample[2], sample[1], sample[0], sample[3]];
+            let block_x1 = (bx + BLOCK).min(x1);
+            let lx0 = (bx - x0) as usize;
+            let lx1 = (block_x1 - x0) as usize;
+            for y in by..block_y1 {
+                let ly = (y - y0) as usize;
+                let row = &mut raw[ly * stride + lx0 * 4..ly * stride + lx1 * 4];
+                for dst in row.as_chunks_mut::<4>().0 {
+                    *dst = bgra;
+                }
+            }
+            bx += BLOCK;
+        }
+        by += BLOCK;
+    }
+    Some(Arc::new(rgpui::RenderImage::new(vec![image::Frame::new(
+        out,
+    )])))
+}
+
+/// 绘制马赛克实时预览：优先直接贴缓存纹理，并做视口外剔除。
+#[allow(clippy::too_many_arguments)]
 fn paint_mosaic_preview(
     window: &mut Window,
     base: &RgbaImage,
+    mosaic_textures: &std::collections::HashMap<(i32, i32, i32, i32), Arc<rgpui::RenderImage>>,
     rect: PixelRect,
     zoom: f32,
     origin_x: f32,
     origin_y: f32,
 ) {
-    const BLOCK: i32 = 12;
-    let x0 = rect.x.floor().max(0.0) as i32;
-    let y0 = rect.y.floor().max(0.0) as i32;
-    let x1 = (rect.x + rect.w).ceil().min(base.width() as f32) as i32;
-    let y1 = (rect.y + rect.h).ceil().min(base.height() as f32) as i32;
-    if x0 >= x1 || y0 >= y1 {
+    let Some(key @ (x0, y0, x1, y1)) = mosaic_bounds_key(rect, base.width(), base.height()) else {
+        return;
+    };
+    let sx0 = origin_x + x0 as f32 * zoom;
+    let sy0 = origin_y + y0 as f32 * zoom;
+    let sx1 = origin_x + x1 as f32 * zoom;
+    let sy1 = origin_y + y1 as f32 * zoom;
+    let vp = window.viewport_size();
+    if sx1 < 0.0 || sy1 < 0.0 || sx0 > vp.width.as_f32() || sy0 > vp.height.as_f32() {
         return;
     }
-
-    let mut by = y0;
-    while by < y1 {
-        let mut bx = x0;
-        while bx < x1 {
-            // 直接采样图片块左上角，预览与导出保持同一马赛克颗粒度。
+    let bounds = Bounds::new(point(px(sx0), px(sy0)), size(px(sx1 - sx0), px(sy1 - sy0)));
+    if let Some(tex) = mosaic_textures.get(&key) {
+        let _ = window.paint_image(bounds, rgpui::Corners::default(), tex.clone(), 0, false);
+        return;
+    }
+    // 兜底路径（仅缓存未命中时触发）：只绘制与视口相交的可见块。
+    const BLOCK: i32 = 12;
+    let vx0 = (((0.0 - origin_x) / zoom).floor() as i32).max(x0);
+    let vy0 = (((0.0 - origin_y) / zoom).floor() as i32).max(y0);
+    let vx1 = (((vp.width.as_f32() - origin_x) / zoom).ceil() as i32).min(x1);
+    let vy1 = (((vp.height.as_f32() - origin_y) / zoom).ceil() as i32).min(y1);
+    if vx0 >= vx1 || vy0 >= vy1 {
+        return;
+    }
+    let start_y = y0 + ((vy0 - y0) / BLOCK) * BLOCK;
+    let start_x = x0 + ((vx0 - x0) / BLOCK) * BLOCK;
+    let mut by = start_y;
+    while by < vy1 {
+        let mut bx = start_x;
+        while bx < vx1 {
             let sample = base.get_pixel(bx as u32, by as u32);
             let color = rgpui::rgba(
                 ((sample[0] as u32) << 24)
@@ -3905,7 +4035,7 @@ fn paint_mosaic_preview(
             );
             let block_x1 = (bx + BLOCK).min(x1);
             let block_y1 = (by + BLOCK).min(y1);
-            let bounds = Bounds::new(
+            let qbounds = Bounds::new(
                 point(
                     px(origin_x + bx as f32 * zoom),
                     px(origin_y + by as f32 * zoom),
@@ -3915,7 +4045,7 @@ fn paint_mosaic_preview(
                     px((block_y1 - by) as f32 * zoom),
                 ),
             );
-            window.paint_quad(fill(bounds, color));
+            window.paint_quad(fill(qbounds, color));
             bx += BLOCK;
         }
         by += BLOCK;
@@ -4280,8 +4410,12 @@ impl Render for ImageViewer {
                     .w(px(dw))
                     .h(px(dh))
                     .relative()
-                    // 底图。
-                    .child(img(self.preview.path.clone()).w(px(dw)).h(px(dh)))
+                    // 底图：优先复用已构建的内存 RenderImage，避免按路径二次解码。
+                    .child(if let Some(render_img) = self.render_image.clone() {
+                        img(render_img).w(px(dw)).h(px(dh))
+                    } else {
+                        img(self.preview.path.clone()).w(px(dw)).h(px(dh))
+                    })
                     // 文字标注层（每条独立底色，开关只决定新建默认值）。
                     .children({
                         let mut marks: Vec<Div> = Vec::new();
@@ -4491,6 +4625,33 @@ impl Render for ImageViewer {
                         } else {
                             Vec::new()
                         };
+                        let mosaic_textures: std::collections::HashMap<
+                            (i32, i32, i32, i32),
+                            Arc<rgpui::RenderImage>,
+                        > = if let Some(base) = &self.base_image {
+                            let mut active_keys = Vec::new();
+                            for shape in self.shapes.iter().chain(self.draft.iter()) {
+                                if let Shape::Mosaic { rect } = shape
+                                    && let Some(key) =
+                                        mosaic_bounds_key(*rect, base.width(), base.height())
+                                {
+                                    active_keys.push(key);
+                                    self.mosaic_cache.entry(key).or_insert_with(|| {
+                                        build_mosaic_render_image(base, key)
+                                            .expect("non-empty mosaic key")
+                                    });
+                                }
+                            }
+                            if self.mosaic_cache.len() > 24 {
+                                self.mosaic_cache.retain(|k, _| active_keys.contains(k));
+                            }
+                            active_keys
+                                .into_iter()
+                                .filter_map(|k| self.mosaic_cache.get(&k).map(|v| (k, v.clone())))
+                                .collect()
+                        } else {
+                            std::collections::HashMap::new()
+                        };
                         canvas(
                             move |bounds, _, _| bounds,
                             move |_bounds, paint_bounds, window, cx| {
@@ -4502,6 +4663,7 @@ impl Render for ImageViewer {
                                         paint_mosaic_preview(
                                             window,
                                             base,
+                                            &mosaic_textures,
                                             *rect,
                                             zoom,
                                             origin.x.as_f32(),
@@ -6540,8 +6702,9 @@ mod tests {
             color: AnnoColor::RED,
             width: 2.0,
         };
-        let (png, path) =
-            annotation_png(Some(base.clone()), std::path::Path::new("unused"), &[shape]).unwrap();
+        let (png, _rgba, path) =
+            annotation_export(Some(base.clone()), std::path::Path::new("unused"), &[shape])
+                .unwrap();
         let output = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(output.dimensions(), (100, 80));
         assert_eq!(output.get_pixel(40, 20).0, [231, 76, 60, 255]);
@@ -6660,5 +6823,14 @@ mod tests {
         assert_eq!(latest_text_index(&shapes), Some(2));
         assert_eq!(latest_text_index(&shapes[..1]), None);
         assert_eq!(latest_text_index(&[]), None);
+    }
+
+    #[test]
+    fn mosaic_cache_builds_nonempty_texture_and_clamps_bounds() {
+        let img = RgbaImage::from_pixel(30, 20, image::Rgba([10, 20, 30, 255]));
+        let key = mosaic_bounds_key(PixelRect::new(-5.0, 2.0, 40.0, 10.0), 30, 20).unwrap();
+        assert_eq!(key, (0, 2, 30, 12));
+        assert!(build_mosaic_render_image(&img, key).is_some());
+        assert!(mosaic_bounds_key(PixelRect::new(40.0, 0.0, 10.0, 10.0), 30, 20).is_none());
     }
 }

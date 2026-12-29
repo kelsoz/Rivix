@@ -137,6 +137,10 @@ version = "0.62.2"
 features = [
     "Win32_Foundation",
     "Win32_Devices_Display",
+    "Foundation",
+    "Graphics_Capture",
+    "Security_Authorization_AppCapabilityAccess",
+    "Win32_System_WinRT",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",

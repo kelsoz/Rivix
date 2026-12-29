@@ -12,7 +12,7 @@ use crate::{
     hotkey::{HotkeyKind, apply_global_hotkey, hotkey_value_to_string, save_hotkey_string},
     i18n::{available_langs, lang, set_lang, tr, tr_fmt},
     ocr, toast,
-    viewer::{open_viewer, preview_from_path},
+    viewer::{open_viewer, open_viewer_with_pixels, preview_from_path},
 };
 use rgpui::{
     Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Render, SharedString, Switch,
@@ -293,8 +293,10 @@ pub fn store_open_editor(enabled: bool) {
 
 /// 后台完成的截图与复制结果，主线程只更新界面。
 pub struct PreparedCapture {
-    /// 临时图片，供剪贴板文件格式及手动编辑使用。
+    /// 临时图片，供剪贴板文件格式及手动编辑使用（仅保存路径与尺寸，不长期驻留像素）。
     pub preview: PreviewImage,
+    /// 刚裁剪好的内存像素，直接透传给刚打开的编辑器避免 UI 线程二次读盘解码 PNG。
+    pub pixels: Option<std::sync::Arc<image::RgbaImage>>,
     /// 是否已复制；复制失败保留图片供手动另存。
     pub copied: Result<bool, String>,
     /// AppKit pasteboard writes run on the UI thread. Keep the worker-encoded bytes.
@@ -330,6 +332,7 @@ pub fn prepare_capture(img: &image::RgbaImage) -> Result<PreparedCapture, String
             w: img.width(),
             h: img.height(),
         },
+        pixels: Some(std::sync::Arc::new(img.clone())),
         copied,
         #[cfg(target_os = "macos")]
         clipboard_png: load_auto_copy().then_some(png),
@@ -367,6 +370,7 @@ fn save_capture_in(
             w: img.width(),
             h: img.height(),
         },
+        pixels: None,
         copied: Ok(false),
         #[cfg(target_os = "macos")]
         clipboard_png: None,
@@ -434,10 +438,10 @@ pub fn finish_capture(
             tr_fmt("shot.copy_failed", &[("error", &error)])
         }
     };
-    // 仅保留系统临时图片，编辑最近一张和手动保存仍可用。
+    // 仅保留系统临时图片路径，编辑最近一张和手动保存仍可用，不常驻整张像素缓冲。
     state.last_preview = Some(preview.clone());
     if load_open_editor() {
-        open_viewer(cx.entity(), cx, preview.clone());
+        open_viewer_with_pixels(cx.entity(), cx, preview.clone(), capture.pixels);
     } else if copy_failed {
         toast::show_important(cx, note.clone());
     } else {
@@ -1275,13 +1279,21 @@ impl RivixApp {
     /// Tab 2：录屏设置（FFmpeg · NVENC 状态徽章 + 默认参数 + 画面/声音开关）。
     fn record_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let (has_ffmpeg, has_nvenc) = crate::record::encoder_capabilities();
-        let enc_label = if has_nvenc {
-            "FFmpeg · NVENC 可用"
-        } else if has_ffmpeg {
-            "FFmpeg 就绪 (CPU)"
-        } else {
-            "未检测到 ffmpeg.exe"
+        let (has_ffmpeg, nvenc_opt, should_probe) = crate::record::cached_encoder_capabilities();
+        if should_probe {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .spawn(async { crate::record::probe_encoder_in_background() })
+                    .await;
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        let enc_label = match (has_ffmpeg, nvenc_opt) {
+            (true, Some(true)) => "FFmpeg · NVENC 可用",
+            (true, Some(false)) => "FFmpeg 就绪 (CPU)",
+            (true, None) => "FFmpeg 检测中…",
+            (false, _) => "未检测到 ffmpeg.exe",
         };
         let is_mp4 = !self.record_cfg.format.eq_ignore_ascii_case("gif");
 

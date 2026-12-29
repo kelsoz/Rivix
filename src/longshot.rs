@@ -10,15 +10,14 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use image::RgbaImage;
 use rgpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, FocusHandle,
-    KeyDownEvent, Pixels, Render, ScreenCaptureFrame, ScreenCaptureSource, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, rgb, size,
+    KeyDownEvent, Pixels, Render, ScreenCaptureSource, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 
 use crate::{
@@ -236,74 +235,167 @@ async fn run_session<E>(
     progress: Arc<AtomicU64>,
     cx: &mut rgpui::AsyncApp,
 ) {
-    let sources = match sources_rx.await {
-        Ok(Ok(sources)) if !sources.is_empty() => sources,
-        _ => {
-            fail_session(&main, tr("cap.no_source"), cx).await;
+    #[cfg(target_os = "windows")]
+    let stitch = {
+        let _ = (sources_rx, primary_id);
+        if cancel.load(Ordering::Relaxed) {
+            finish_cancelled(&main, cx).await;
             return;
         }
-    };
-    if cancel.load(Ordering::Relaxed) {
-        finish_cancelled(&main, cx).await;
-        return;
-    }
-    let source = crate::record::pick_source_for_display(&sources, spec.display_id, primary_id);
-    // 保留有界的连续帧，不能在拼接期间覆盖中间画面，否则后续可能再无重叠。
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<RgbaImage>(8);
-    let callback_stop = stop.clone();
-    let last_sent = Arc::new(Mutex::new(None::<Instant>));
-    let last_sent_cb = last_sent.clone();
-    let first_frame_logged_cb = Arc::new(AtomicBool::new(false));
-    let crop = spec.crop_px;
-    let callback: Box<dyn Fn(ScreenCaptureFrame) + Send> =
-        Box::new(move |frame: ScreenCaptureFrame| {
-            if callback_stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let now = Instant::now();
-            if let Ok(guard) = last_sent_cb.lock()
-                && let Some(previous) = *guard
-                && now.duration_since(previous) < FRAME_INTERVAL
-            {
-                return;
-            }
-            if let Some(rgba) = frame.to_rgba() {
-                if first_frame_logged_cb
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    cap_log(&format!(
-                        "长截图实时帧已到达：{}x{}",
-                        rgba.width(),
-                        rgba.height()
-                    ));
-                }
-                if let Ok(mut guard) = last_sent_cb.lock() {
-                    *guard = Some(now);
-                }
-                let cropped = crate::record::crop_rgba_clamped(&rgba, crop);
-                // 队列满时背压等待，保持帧序；通道关闭会立即退出，避免无限积压。
-                let _ = frame_tx.send(cropped);
-            }
-        });
-    let foreground = cx.foreground_executor().clone();
-    let stream = match source.stream(&foreground, callback).await {
-        Ok(Ok(stream)) => stream,
-        _ => {
+        let Some(scap_target) = crate::capture::find_scap_display(spec.display_id) else {
+            fail_session(&main, tr("cap.no_source"), cx).await;
+            return;
+        };
+        let stitch_stop = stop.clone();
+        let crop = spec.crop_px;
+        let options = scap_rs::capturer::Options {
+            fps: 15,
+            show_cursor: false,
+            show_highlight: false,
+            target: Some(scap_target),
+            crop_area: None,
+            output_type: scap_rs::frame::FrameType::RGB,
+            output_resolution: scap_rs::capturer::Resolution::Captured,
+            excluded_targets: None,
+        };
+        let control = scap_rs::capturer::StreamControl {
+            crop_px: Some(crop),
+            stop: Some(stop.clone()),
+            paused: None,
+            min_interval: Some(FRAME_INTERVAL),
+            single_frame: false,
+            // 保留容量 8 的有界连续帧队列，并带停止感知背压，既不丢重叠帧也不死锁。
+            delivery: scap_rs::capturer::DeliveryPolicy::Bounded(8),
+        };
+        let Ok(mut capturer) = scap_rs::capturer::Capturer::build_with_control(options, control)
+        else {
+            fail_session(&main, tr("cap.stream_fail"), cx).await;
+            return;
+        };
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capturer.start_capture();
+        }));
+        if started.is_err() {
             fail_session(&main, tr("cap.stream_fail"), cx).await;
             return;
         }
+        cap_log("长截图捕获流已启动（底层选区裁剪）");
+        cx.background_executor()
+            .spawn(async move {
+                let mut stitcher = LongStitcher::new(spec.initial)?;
+                let mut first_logged = false;
+                loop {
+                    match capturer.get_next_frame_timeout(Duration::from_millis(100)) {
+                        Ok(raw_frame) => {
+                            let Some(frame) = crate::capture::scap_frame_to_rgba(raw_frame) else {
+                                continue;
+                            };
+                            if !first_logged {
+                                first_logged = true;
+                                cap_log(&format!(
+                                    "长截图实时帧已到达：{}x{}",
+                                    frame.width(),
+                                    frame.height()
+                                ));
+                            }
+                            match stitcher.push(&frame) {
+                                StitchOutcome::Appended => {
+                                    progress.store(stitcher.height() as u64, Ordering::Relaxed);
+                                    cap_log(&format!("长截图拼接追加：高度 {}", stitcher.height()));
+                                }
+                                StitchOutcome::Limit => {
+                                    cap_log("长截图已达到像素上限，提前结束");
+                                    stitch_stop.store(true, Ordering::Relaxed);
+                                    return Ok(stitcher);
+                                }
+                                StitchOutcome::Ignored => {}
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stitch_stop.load(Ordering::Relaxed) {
+                                return Ok(stitcher);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            if stitch_stop.load(Ordering::Relaxed) {
+                                return Ok(stitcher);
+                            }
+                            return Err("屏幕捕获流已断开".to_string());
+                        }
+                    }
+                }
+            })
+            .await
     };
-    let stitch_stop = stop.clone();
-    cap_log("长截图捕获流已启动");
-    let stitch = cx
-        .background_executor()
-        .spawn(async move {
-            let mut stitcher = LongStitcher::new(spec.initial)?;
-            loop {
-                match frame_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(frame) => {
-                        match stitcher.push(&frame) {
+    #[cfg(not(target_os = "windows"))]
+    let stitch = {
+        use rgpui::ScreenCaptureFrame;
+        use std::time::Instant;
+        let sources = match sources_rx.await {
+            Ok(Ok(sources)) if !sources.is_empty() => sources,
+            _ => {
+                fail_session(&main, tr("cap.no_source"), cx).await;
+                return;
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            finish_cancelled(&main, cx).await;
+            return;
+        }
+        let source = crate::record::pick_source_for_display(&sources, spec.display_id, primary_id);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<RgbaImage>(8);
+        let callback_stop = stop.clone();
+        let last_sent = Arc::new(Mutex::new(None::<Instant>));
+        let last_sent_cb = last_sent.clone();
+        let first_frame_logged_cb = Arc::new(AtomicBool::new(false));
+        let crop = spec.crop_px;
+        let callback: Box<dyn Fn(ScreenCaptureFrame) + Send> =
+            Box::new(move |frame: ScreenCaptureFrame| {
+                if callback_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let now = Instant::now();
+                if let Ok(guard) = last_sent_cb.lock()
+                    && let Some(previous) = *guard
+                    && now.duration_since(previous) < FRAME_INTERVAL
+                {
+                    return;
+                }
+                if let Some(rgba) = frame.to_rgba() {
+                    if first_frame_logged_cb
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        cap_log(&format!(
+                            "长截图实时帧已到达：{}x{}",
+                            rgba.width(),
+                            rgba.height()
+                        ));
+                    }
+                    if let Ok(mut guard) = last_sent_cb.lock() {
+                        *guard = Some(now);
+                    }
+                    let cropped = crate::record::crop_rgba_clamped(&rgba, crop);
+                    let _ = frame_tx.send(cropped);
+                }
+            });
+        let foreground = cx.foreground_executor().clone();
+        let stream = match source.stream(&foreground, callback).await {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                fail_session(&main, tr("cap.stream_fail"), cx).await;
+                return;
+            }
+        };
+        let stitch_stop = stop.clone();
+        cap_log("长截图捕获流已启动");
+        let stitch = cx
+            .background_executor()
+            .spawn(async move {
+                let mut stitcher = LongStitcher::new(spec.initial)?;
+                loop {
+                    match frame_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) => match stitcher.push(&frame) {
                             StitchOutcome::Appended => {
                                 progress.store(stitcher.height() as u64, Ordering::Relaxed);
                                 cap_log(&format!("长截图拼接追加：高度 {}", stitcher.height()));
@@ -311,26 +403,25 @@ async fn run_session<E>(
                             StitchOutcome::Limit => {
                                 cap_log("长截图已达到像素上限，提前结束");
                                 stitch_stop.store(true, Ordering::Relaxed);
-                                // 达到内存边界仍交付已拼接的内容，避免整次截图丢失。
                                 return Ok(stitcher);
                             }
                             StitchOutcome::Ignored => {}
+                        },
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stitch_stop.load(Ordering::Relaxed) {
+                                return Ok(stitcher);
+                            }
                         }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // 完成时先消费队列中的最后一帧，再等待捕获回调真正停止。
-                        if stitch_stop.load(Ordering::Relaxed) {
-                            return Ok(stitcher);
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("屏幕捕获流已断开".to_string());
                         }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err("屏幕捕获流已断开".to_string());
                     }
                 }
-            }
-        })
-        .await;
-    drop(stream);
+            })
+            .await;
+        drop(stream);
+        stitch
+    };
     if cancel.load(Ordering::Relaxed) {
         finish_cancelled(&main, cx).await;
         return;

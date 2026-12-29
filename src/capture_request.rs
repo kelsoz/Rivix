@@ -27,7 +27,12 @@ pub fn request_path() -> io::Result<PathBuf> {
 pub fn publish() -> io::Result<()> {
     let marker = request_path()?;
     fs::create_dir_all(marker.parent().expect("request has parent"))?;
-    publish_at(&marker)
+    let res = publish_at(&marker);
+    #[cfg(windows)]
+    if res.is_ok() {
+        signal_request_event();
+    }
+    res
 }
 
 fn publish_at(marker: &Path) -> io::Result<()> {
@@ -117,6 +122,9 @@ pub fn publish_edit(path: &Path) -> io::Result<()> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
+    } else {
+        #[cfg(windows)]
+        signal_request_event();
     }
     result
 }
@@ -150,6 +158,106 @@ pub fn take_edit(marker: &Path) -> io::Result<Option<PathBuf>> {
         .and_then(|b| serde_json::from_slice::<PathBuf>(&b).ok())
         .filter(|p| valid_edit_path(p) && p.is_file()))
 }
+
+#[cfg(windows)]
+const REQUEST_EVENT_NAME: windows::core::PCWSTR =
+    windows::core::w!(r"Local\RivixCaptureRequestEvent");
+
+/// 通知常驻实例立刻检查信箱（配合命名事件实现毫秒级唤醒，无需 150ms 轮询）。
+#[cfg(windows)]
+fn signal_request_event() {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{CreateEventW, SetEvent},
+    };
+    unsafe {
+        if let Ok(handle) = CreateEventW(None, false, false, REQUEST_EVENT_NAME) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Windows 系统事件 + 目录变更双监听：
+/// - 本程序 `--capture-ui`/`--edit-ui` 通过命名事件立即唤醒；
+/// - 外部程序（如 Smoooth Dock）直接写信箱文件时通过目录变更通知立即唤醒；
+/// - 空闲时完全阻塞在内核对象上，零 150ms 轮询唤醒。
+#[cfg(windows)]
+pub struct RequestWatcher {
+    event: isize,
+    dir_notify: Option<isize>,
+}
+
+#[cfg(windows)]
+impl RequestWatcher {
+    pub fn new(mailbox_dir: &Path) -> Option<Self> {
+        use windows::Win32::{
+            Storage::FileSystem::{
+                FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+                FindFirstChangeNotificationW,
+            },
+            System::Threading::CreateEventW,
+        };
+        use windows::core::HSTRING;
+        let _ = fs::create_dir_all(mailbox_dir);
+        let event = unsafe { CreateEventW(None, false, false, REQUEST_EVENT_NAME).ok()? };
+        let dir_h = HSTRING::from(mailbox_dir.as_os_str());
+        let dir_notify = unsafe {
+            FindFirstChangeNotificationW(
+                &dir_h,
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .map(|h| h.0 as isize)
+        };
+        Some(Self {
+            event: event.0 as isize,
+            dir_notify,
+        })
+    }
+
+    /// 阻塞等待任意触发事件或超时兜底（应在后台线程调用）。
+    pub fn wait(&self, timeout: Duration) {
+        use windows::Win32::{
+            Foundation::{HANDLE, WAIT_OBJECT_0},
+            Storage::FileSystem::FindNextChangeNotification,
+            System::Threading::WaitForMultipleObjects,
+        };
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let mut handles = [HANDLE(self.event as *mut _), HANDLE::default()];
+        let count = if let Some(dn) = self.dir_notify {
+            handles[1] = HANDLE(dn as *mut _);
+            2
+        } else {
+            1
+        };
+        let result = unsafe { WaitForMultipleObjects(&handles[..count], false, ms) };
+        if count == 2 && result.0 == WAIT_OBJECT_0.0 + 1 {
+            unsafe {
+                let _ = FindNextChangeNotification(handles[1]);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RequestWatcher {
+    fn drop(&mut self) {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Storage::FileSystem::FindCloseChangeNotification,
+        };
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.event as *mut _));
+            if let Some(dn) = self.dir_notify {
+                let _ = FindCloseChangeNotification(HANDLE(dn as *mut _));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +309,17 @@ mod tests {
         publish_at(&marker)?;
         assert!(take(&marker)?);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_watcher_wakes_immediately_on_signal() {
+        let dir = std::env::temp_dir().join(format!("rivix-watch-test-{}", std::process::id()));
+        let watcher = RequestWatcher::new(&dir).expect("create watcher");
+        signal_request_event();
+        let t0 = std::time::Instant::now();
+        watcher.wait(Duration::from_secs(2));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

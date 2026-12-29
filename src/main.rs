@@ -194,6 +194,10 @@ fn main() {
                 let mut capture_on_start = capture_ui;
                 let mut edit_on_start = edit_ui;
                 let edit_marker = capture_request::edit_request_path().ok();
+                let watcher = marker
+                    .parent()
+                    .and_then(capture_request::RequestWatcher::new)
+                    .map(std::sync::Arc::new);
                 loop {
                     // 同一常驻实例复用现有标注窗口，无需二次选择文件。
                     let edit = edit_on_start.take().or_else(|| {
@@ -216,9 +220,18 @@ fn main() {
                             tray::trigger_capture(cx, main_win, ipc_main.clone(), false)
                         });
                     }
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(150))
-                        .await;
+                    if let Some(w) = watcher.clone() {
+                        // 由系统命名事件 + 目录变更通知即时唤醒，5 秒兜底防漏信号。
+                        cx.background_executor()
+                            .spawn(async move {
+                                w.wait(std::time::Duration::from_secs(5));
+                            })
+                            .await;
+                    } else {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(150))
+                            .await;
+                    }
                 }
             })
             .detach();

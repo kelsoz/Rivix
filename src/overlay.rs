@@ -124,6 +124,8 @@ pub fn open_overlays(
         return false;
     }
     let session = OverlaySession::new();
+    // 多屏同轮截图只枚举一次窗口快照，避免每块屏建窗都在 UI 线程重复遍历顶层窗口。
+    let windows = Rc::new(crate::window::list_windows());
     ACTIVE_OVERLAY.with(|active| *active.borrow_mut() = Some(Rc::downgrade(&session)));
     let mut opened = 0;
     for (index, frame) in frames.into_iter().enumerate() {
@@ -131,7 +133,15 @@ pub fn open_overlays(
         if session.is_finished() {
             break;
         }
-        if open_overlay(main.clone(), cx, frame, index, session.clone(), long) {
+        if open_overlay(
+            main.clone(),
+            cx,
+            frame,
+            index,
+            session.clone(),
+            windows.clone(),
+            long,
+        ) {
             opened += 1;
         }
     }
@@ -166,6 +176,7 @@ fn open_overlay(
     frame: CapturedFrame,
     index: usize,
     session: Rc<OverlaySession>,
+    windows: Rc<Vec<crate::window::CaptureWindow>>,
     long: bool,
 ) -> bool {
     let (img_w, img_h) = (frame.img_w, frame.img_h);
@@ -232,6 +243,7 @@ fn open_overlay(
                     display_bounds,
                     frame_image.clone(),
                     session_for_build.clone(),
+                    windows.clone(),
                     index,
                     long,
                 )
@@ -291,7 +303,7 @@ struct SelectView {
     /// 当前吸附高亮的窗口（视图逻辑像素矩形 + 标题），未拖拽时悬停吸附，点击即截该窗口。
     hover: Option<((f32, f32, f32, f32), String)>,
     /// 冻结画面对应的窗口快照，鼠标移动时不再反复枚举系统窗口。
-    windows: Vec<crate::window::CaptureWindow>,
+    windows: Rc<Vec<crate::window::CaptureWindow>>,
     /// 本轮多屏浮层的共享会话（完成 / 取消时统一关闭其余屏的浮层）。
     session: Rc<OverlaySession>,
     /// 本浮层对应的屏序号（会话内唯一）。
@@ -431,6 +443,7 @@ impl SelectView {
         display_bounds: Bounds<Pixels>,
         frame_image: Arc<RenderImage>,
         session: Rc<OverlaySession>,
+        windows: Rc<Vec<crate::window::CaptureWindow>>,
         index: usize,
         long_capture: bool,
     ) -> Self {
@@ -473,7 +486,7 @@ impl SelectView {
             pointer: None,
             focus_handle: cx.focus_handle(),
             hover: None,
-            windows: crate::window::list_windows(),
+            windows,
             session,
             index,
             qr_codes: Vec::new(),

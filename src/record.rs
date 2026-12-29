@@ -412,19 +412,85 @@ fn find_ffmpeg() -> Option<PathBuf> {
 
 mod encoder;
 
-/// 探测 FFmpeg 是否可用 `h264_nvenc`（避免无 N 卡环境直接报错）。
-fn supports_nvenc(ffmpeg: &Path) -> bool {
-    !cfg!(target_os = "macos") && encoder::probe(hidden_command(ffmpeg), &AtomicBool::new(false))
+#[derive(Default)]
+struct EncoderProbeCache {
+    ffmpeg_path: Option<PathBuf>,
+    nvenc: Option<bool>,
+    probing: bool,
 }
 
-/// 查询当前录屏编码器就绪状态（缓存结果，供设置页实时展示徽章）。
-/// 返回 `(ffmpeg_found, nvenc_supported)`。
+fn encoder_cache() -> &'static Mutex<EncoderProbeCache> {
+    static CACHE: OnceLock<Mutex<EncoderProbeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EncoderProbeCache::default()))
+}
+
+/// 按 ffmpeg 路径缓存 NVENC 探测结果；ffmpeg 路径变化时自动失效重探。
+pub(crate) fn probe_nvenc_cached(ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    if let Ok(guard) = encoder_cache().lock()
+        && guard.ffmpeg_path.as_deref() == Some(ffmpeg)
+        && let Some(nvenc) = guard.nvenc
+    {
+        return nvenc;
+    }
+    let nvenc = encoder::probe(hidden_command(ffmpeg), stop);
+    if !stop.load(Ordering::Acquire)
+        && let Ok(mut guard) = encoder_cache().lock()
+    {
+        guard.ffmpeg_path = Some(ffmpeg.to_path_buf());
+        guard.nvenc = Some(nvenc);
+        guard.probing = false;
+    }
+    nvenc
+}
+
+/// 非阻塞查询编码器缓存状态：返回 `(ffmpeg_found, Option<nvenc_supported>, should_spawn_probe)`。
+/// 设置页渲染时调用，永不在 UI 线程同步启动 ffmpeg 子进程。
+pub fn cached_encoder_capabilities() -> (bool, Option<bool>, bool) {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        if let Ok(mut guard) = encoder_cache().lock() {
+            guard.ffmpeg_path = None;
+            guard.nvenc = None;
+            guard.probing = false;
+        }
+        return (false, Some(false), false);
+    };
+    if cfg!(target_os = "macos") {
+        return (true, Some(false), false);
+    }
+    if let Ok(mut guard) = encoder_cache().lock() {
+        if guard.ffmpeg_path.as_deref() != Some(ffmpeg.as_path()) {
+            guard.ffmpeg_path = Some(ffmpeg);
+            guard.nvenc = None;
+            guard.probing = false;
+        }
+        if let Some(nvenc) = guard.nvenc {
+            return (true, Some(nvenc), false);
+        }
+        if guard.probing {
+            return (true, None, false);
+        }
+        guard.probing = true;
+        return (true, None, true);
+    }
+    (true, None, false)
+}
+
+/// 后台执行一次编码器 NVENC 探测并写入缓存。
+pub fn probe_encoder_in_background() -> (bool, bool) {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return (false, false);
+    };
+    let nvenc = probe_nvenc_cached(&ffmpeg, &AtomicBool::new(false));
+    (true, nvenc)
+}
+
+/// 查询当前录屏编码器就绪状态（同步兼容入口，优先复用缓存）。
+#[allow(dead_code)]
 pub fn encoder_capabilities() -> (bool, bool) {
-    static CAPS: OnceLock<(bool, bool)> = OnceLock::new();
-    *CAPS.get_or_init(|| match find_ffmpeg() {
-        Some(ff) => (true, supports_nvenc(&ff)),
-        None => (false, false),
-    })
+    probe_encoder_in_background()
 }
 
 /// 构造不弹出控制台黑框的命令对象。
@@ -456,8 +522,10 @@ pub fn start_recording(
         return Err("未找到 ffmpeg.exe（请将其放到 rivix.exe 同目录或系统 PATH）".to_string());
     };
 
+    #[cfg(not(target_os = "windows"))]
     let sources_rx = cx.screen_capture_sources();
     let out_path = next_recording_path(spec.format);
+    #[cfg(not(target_os = "windows"))]
     let primary_display_id = cx.primary_display().map(|d| d.id());
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -497,7 +565,7 @@ pub fn start_recording(
     tray::refresh_labels(cx);
     tray::start_recording_pulse(cx);
 
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<RgbaImage>(4);
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<RgbaImage>(2);
     let stream_stop = stop_flag.clone();
     let stream_paused = paused_flag.clone();
     let fps = spec.fps.clamp(5, 60);
@@ -505,8 +573,9 @@ pub fn start_recording(
     let crop = spec.crop_px;
     let show_cursor = spec.show_cursor;
     let crop_origin_px = (spec.border_px.0 + 3, spec.border_px.1 + 3);
-    let last_sent = Arc::new(Mutex::new(None::<Instant>));
-    let last_sent_cb = last_sent.clone();
+    #[cfg(not(target_os = "windows"))]
+    let next_due_cb = Arc::new(Mutex::new(None::<Instant>));
+    #[cfg(not(target_os = "windows"))]
     let foreground = cx.foreground_executor().clone();
 
     let stop_for_bg = stop_flag.clone();
@@ -517,65 +586,91 @@ pub fn start_recording(
     let spec_for_bg = spec.clone();
 
     cx.spawn(async move |cx| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let executor = cx.background_executor().clone();
-        let sources =
-            match wait_for_record_startup(sources_rx, &stop_for_bg, deadline, &executor).await {
-                Some(Ok(Ok(list))) if !list.is_empty() => list,
-                _ => {
-                    cx.update(|cx| {
-                        if cancel_for_bg.load(Ordering::Relaxed) {
-                            finish_cancelled(&main, None, cx);
-                            return;
-                        }
-                        cleanup_session(cx);
-                        let msg = tr("cap.no_source");
-                        main.update(cx, |state, cx| state.set_status(&msg, cx));
-                        toast::show_important(cx, msg);
-                    });
-                    return;
-                }
-            };
-
-        if cancel_for_bg.load(Ordering::Relaxed) {
-            cx.update(|cx| finish_cancelled(&main, None, cx));
-            return;
-        }
-
-        let source = pick_source_for_display(&sources, spec_for_bg.display_id, primary_display_id);
-        let callback: Box<dyn Fn(rgpui::ScreenCaptureFrame) + Send> =
-            Box::new(move |frame: rgpui::ScreenCaptureFrame| {
-                if stream_stop.load(Ordering::Relaxed) || stream_paused.load(Ordering::Relaxed) {
-                    return;
-                }
-                let now = Instant::now();
-                if let Ok(mut guard) = last_sent_cb.lock() {
-                    if let Some(prev) = *guard
-                        && now.duration_since(prev) < min_interval
-                    {
+        #[cfg(target_os = "windows")]
+        let _keep_stream = {
+            let Some(scap_target) = crate::capture::find_scap_display(spec_for_bg.display_id)
+            else {
+                cx.update(|cx| {
+                    if cancel_for_bg.load(Ordering::Relaxed) {
+                        finish_cancelled(&main, None, cx);
                         return;
                     }
-                    *guard = Some(now);
+                    cleanup_session(cx);
+                    let msg = tr("cap.no_source");
+                    main.update(cx, |state, cx| state.set_status(&msg, cx));
+                    toast::show_important(cx, msg);
+                });
+                return;
+            };
+            if cancel_for_bg.load(Ordering::Relaxed) {
+                cx.update(|cx| finish_cancelled(&main, None, cx));
+                return;
+            }
+            let (started_tx, started_rx) = mpsc::sync_channel::<bool>(1);
+            let capture_thread = std::thread::spawn(move || {
+                let options = scap_rs::capturer::Options {
+                    fps,
+                    show_cursor: false,
+                    show_highlight: false,
+                    target: Some(scap_target),
+                    crop_area: None,
+                    output_type: scap_rs::frame::FrameType::RGB,
+                    output_resolution: scap_rs::capturer::Resolution::Captured,
+                    excluded_targets: None,
+                };
+                let control = scap_rs::capturer::StreamControl {
+                    crop_px: Some(crop),
+                    stop: Some(stream_stop.clone()),
+                    paused: Some(stream_paused.clone()),
+                    min_interval: Some(min_interval),
+                    single_frame: false,
+                    delivery: scap_rs::capturer::DeliveryPolicy::LatestOnly,
+                };
+                let Ok(mut capturer) =
+                    scap_rs::capturer::Capturer::build_with_control(options, control)
+                else {
+                    let _ = started_tx.send(false);
+                    return;
+                };
+                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capturer.start_capture();
+                }));
+                if started.is_err() {
+                    let _ = started_tx.send(false);
+                    return;
                 }
-                if let Some(rgba) = frame.to_rgba() {
-                    let mut cropped = crop_rgba_clamped(&rgba, crop);
-                    if show_cursor {
-                        cursor_overlay::draw_cursor_on_frame(&mut cropped, crop_origin_px);
+                let _ = started_tx.send(true);
+                while !stream_stop.load(Ordering::Relaxed) {
+                    match capturer.get_next_frame_timeout(Duration::from_millis(50)) {
+                        Ok(frame) => {
+                            if stream_paused.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if let Some(mut cropped) = crate::capture::scap_frame_to_rgba(frame) {
+                                if show_cursor {
+                                    cursor_overlay::draw_cursor_on_frame(
+                                        &mut cropped,
+                                        crop_origin_px,
+                                    );
+                                }
+                                let _ = frame_tx.try_send(cropped);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    let _ = frame_tx.try_send(cropped);
                 }
+                drop(capturer);
             });
-
-        let stream = match wait_for_record_startup(
-            source.stream(&foreground, callback),
-            &stop_for_bg,
-            deadline,
-            &executor,
-        )
-        .await
-        {
-            Some(Ok(Ok(s))) => s,
-            _ => {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    started_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap_or(false)
+                })
+                .await;
+            if !ok {
                 cx.update(|cx| {
                     if cancel_for_bg.load(Ordering::Relaxed) {
                         finish_cancelled(&main, None, cx);
@@ -588,10 +683,101 @@ pub fn start_recording(
                 });
                 return;
             }
+            capture_thread
         };
 
-        // 保持 stream 在录制生命周期内存活，直到外部请求停止。
-        let _keep_stream = stream;
+        #[cfg(not(target_os = "windows"))]
+        let _keep_stream =
+            {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let executor = cx.background_executor().clone();
+                let sources =
+                    match wait_for_record_startup(sources_rx, &stop_for_bg, deadline, &executor)
+                        .await
+                    {
+                        Some(Ok(Ok(list))) if !list.is_empty() => list,
+                        _ => {
+                            cx.update(|cx| {
+                                if cancel_for_bg.load(Ordering::Relaxed) {
+                                    finish_cancelled(&main, None, cx);
+                                    return;
+                                }
+                                cleanup_session(cx);
+                                let msg = tr("cap.no_source");
+                                main.update(cx, |state, cx| state.set_status(&msg, cx));
+                                toast::show_important(cx, msg);
+                            });
+                            return;
+                        }
+                    };
+
+                if cancel_for_bg.load(Ordering::Relaxed) {
+                    cx.update(|cx| finish_cancelled(&main, None, cx));
+                    return;
+                }
+
+                let source =
+                    pick_source_for_display(&sources, spec_for_bg.display_id, primary_display_id);
+                let callback: Box<dyn Fn(rgpui::ScreenCaptureFrame) + Send> =
+                    Box::new(move |frame: rgpui::ScreenCaptureFrame| {
+                        if stream_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if stream_paused.load(Ordering::Relaxed) {
+                            if let Ok(mut guard) = next_due_cb.lock() {
+                                *guard = None;
+                            }
+                            return;
+                        }
+                        let now = Instant::now();
+                        if let Ok(mut guard) = next_due_cb.lock() {
+                            if let Some(due) = *guard {
+                                if now < due {
+                                    return;
+                                }
+                                let next = due + min_interval;
+                                *guard = Some(if now >= next {
+                                    now + min_interval
+                                } else {
+                                    next
+                                });
+                            } else {
+                                *guard = Some(now + min_interval);
+                            }
+                        }
+                        if let Some(rgba) = frame.to_rgba() {
+                            let mut cropped = crop_rgba_clamped(&rgba, crop);
+                            if show_cursor {
+                                cursor_overlay::draw_cursor_on_frame(&mut cropped, crop_origin_px);
+                            }
+                            let _ = frame_tx.try_send(cropped);
+                        }
+                    });
+
+                match wait_for_record_startup(
+                    source.stream(&foreground, callback),
+                    &stop_for_bg,
+                    deadline,
+                    &executor,
+                )
+                .await
+                {
+                    Some(Ok(Ok(s))) => s,
+                    _ => {
+                        cx.update(|cx| {
+                            if cancel_for_bg.load(Ordering::Relaxed) {
+                                finish_cancelled(&main, None, cx);
+                                return;
+                            }
+                            cleanup_session(cx);
+                            let msg = tr_fmt("rec.failed", &[("msg", "stream start failed")]);
+                            main.update(cx, |state, cx| state.set_status(&msg, cx));
+                            toast::show_important(cx, msg);
+                        });
+                        return;
+                    }
+                }
+            };
         let out_for_pipeline = out_for_bg.clone();
         let (reserved, result) = cx
             .background_executor()
@@ -674,6 +860,7 @@ pub fn start_recording(
 }
 
 /// Capture setup also observes stop/cancel, before the supervisor owns a child.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 async fn wait_for_record_startup<T>(
     job: impl std::future::Future<Output = T>,
     stop: &AtomicBool,
@@ -697,6 +884,7 @@ async fn wait_for_record_startup<T>(
 }
 
 /// 按 DisplayId 选取对应的系统捕获源（无精确匹配时回退主屏或首个源）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn pick_source_for_display(
     sources: &[Rc<dyn ScreenCaptureSource>],
     target: Option<DisplayId>,
@@ -759,6 +947,7 @@ fn next_recording_path(format: RecordFormat) -> PathBuf {
 }
 
 /// 裁剪整屏 RGBA 到偶数对齐的目标矩形（越界时安全钳制）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn crop_rgba_clamped(src: &RgbaImage, crop: (u32, u32, u32, u32)) -> RgbaImage {
     let (sw, sh) = src.dimensions();
     let x = crop.0.min(sw.saturating_sub(2));
@@ -766,6 +955,25 @@ pub(crate) fn crop_rgba_clamped(src: &RgbaImage, crop: (u32, u32, u32, u32)) -> 
     let w = crop.2.min(sw.saturating_sub(x)).max(2);
     let h = crop.3.min(sh.saturating_sub(y)).max(2);
     image::imageops::crop_imm(src, x, y, w, h).to_image()
+}
+
+/// 计算单次唤醒应补写的帧数（有界防卡死）以及未到期时的精准休眠时长。
+pub(crate) fn compute_writer_step(
+    active_ns: u64,
+    next_frame_ns: u64,
+    interval_ns: u64,
+    max_catchup: u32,
+) -> (u32, Duration) {
+    let interval = interval_ns.max(1);
+    if active_ns >= next_frame_ns {
+        let behind = (active_ns - next_frame_ns) / interval + 1;
+        let due = behind.min(max_catchup.max(1) as u64) as u32;
+        (due, Duration::ZERO)
+    } else {
+        let remaining = Duration::from_nanos(next_frame_ns - active_ns)
+            .clamp(Duration::from_millis(1), Duration::from_millis(15));
+        (0, remaining)
+    }
 }
 
 /// 将任意尺寸 RGBA 图像拷贝进固定 `(width, height)` 的连续 RGBA 缓冲区（不足补黑、超出裁剪）。
@@ -817,7 +1025,7 @@ fn run_ffmpeg_pipeline(
 
     let use_nvenc = !cfg!(target_os = "macos")
         && spec.format == RecordFormat::Mp4
-        && encoder::probe(hidden_command(ffmpeg), stop);
+        && probe_nvenc_cached(ffmpeg, stop);
     if stop.load(Ordering::Acquire) {
         return Err("no video frames captured".into());
     }
@@ -916,14 +1124,14 @@ fn run_ffmpeg_pipeline(
         #[cfg(windows)]
         let data_clock = data_clock.clone();
         std::thread::spawn(move || {
-            // 3. 以恒定帧率向 FFmpeg stdin 输送裁剪后的 RGBA 帧。
+            // 3. 以恒定帧率向 FFmpeg stdin 输送裁剪后的 RGBA 帧（按截止时间休眠 + 有界补帧 + 静态画面复用缓冲）。
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut frame_buf = vec![0u8; width as usize * height as usize * 4];
-            let mut last_img: Option<RgbaImage> = None;
+            let mut has_packed_frame = false;
             let mut active_ns: u64 = 0;
             let mut last_tick = Instant::now();
             let mut next_frame_ns: u64 = 0;
-            let interval_ns = frame_interval.as_nanos() as u64;
+            let interval_ns = (frame_interval.as_nanos() as u64).max(1);
             let mut written_frames: u64 = 0;
             #[cfg(windows)]
             if let Some(clock) = &data_clock {
@@ -937,32 +1145,55 @@ fn run_ffmpeg_pipeline(
                 let data_elapsed = data_clock.as_ref().map(|clock| clock.elapsed_ns());
                 #[cfg(not(windows))]
                 let data_elapsed: Option<u64> = None;
+                let is_paused = paused.load(Ordering::Relaxed);
                 if let Some(ns) = data_elapsed {
                     active_ns = ns;
                     elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
-                } else if !paused.load(Ordering::Relaxed) {
+                } else if !is_paused {
                     active_ns += now.duration_since(last_tick).as_nanos() as u64;
                     elapsed_ms.store(active_ns / 1_000_000, Ordering::Relaxed);
                 }
                 last_tick = now;
 
+                // 只打包最新一帧；画面未变时直接复用 frame_buf，省去整帧拷贝。
+                let mut newest: Option<RgbaImage> = None;
                 while let Ok(img) = frame_rx.try_recv() {
-                    last_img = Some(img);
+                    newest = Some(img);
+                }
+                if let Some(img) = newest {
+                    pack_rgba_exact(&img, width, height, &mut frame_buf);
+                    has_packed_frame = true;
                 }
 
-                if !paused.load(Ordering::Relaxed)
-                    && active_ns >= next_frame_ns
-                    && let Some(ref img) = last_img
-                {
-                    pack_rgba_exact(img, width, height, &mut frame_buf);
-                    if stdin.write_all(&frame_buf).is_err() {
+                if !is_paused && has_packed_frame {
+                    let (due_count, sleep_for) =
+                        compute_writer_step(active_ns, next_frame_ns, interval_ns, 4);
+                    let mut broken = false;
+                    for _ in 0..due_count {
+                        if stdin.write_all(&frame_buf).is_err() {
+                            broken = true;
+                            break;
+                        }
+                        written_frames += 1;
+                        next_frame_ns += interval_ns;
+                    }
+                    if broken {
                         break;
                     }
-                    written_frames += 1;
-                    next_frame_ns += interval_ns;
+                    if due_count == 0 {
+                        std::thread::sleep(sleep_for);
+                    } else {
+                        // 写完后按剩余截止时间精准休眠，高帧率不固定空睡 6ms。
+                        let after_ns = active_ns + now.elapsed().as_nanos() as u64;
+                        if next_frame_ns > after_ns {
+                            let wait = Duration::from_nanos(next_frame_ns - after_ns)
+                                .clamp(Duration::from_millis(1), Duration::from_millis(15));
+                            std::thread::sleep(wait);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(8));
                 }
-
-                std::thread::sleep(Duration::from_millis(6));
             }
 
             #[cfg(windows)]
@@ -2797,5 +3028,23 @@ mod tests {
         );
         assert!(fitted.2 <= 1280.0 + 0.1);
         assert!(fitted.3 <= 720.0 + 0.1);
+    }
+}
+
+#[cfg(test)]
+mod perf_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn writer_step_paces_and_caps_catchup() {
+        let interval = 16_666_667u64;
+        let (due, wait) = compute_writer_step(10_000_000, 15_000_000, interval, 4);
+        assert_eq!(due, 0);
+        assert_eq!(wait, Duration::from_nanos(5_000_000));
+        let (due, wait) = compute_writer_step(interval, interval, interval, 4);
+        assert_eq!(due, 1);
+        assert_eq!(wait, Duration::ZERO);
+        let (due, _) = compute_writer_step(interval * 20, 0, interval, 4);
+        assert_eq!(due, 4);
     }
 }

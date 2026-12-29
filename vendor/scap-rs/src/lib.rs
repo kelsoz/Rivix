@@ -22,6 +22,7 @@ mod utils;
 // 重新导出常用类型和函数，方便用户使用
 pub use targets::Target; // 目标类型枚举
 pub use targets::get_all_targets; // 获取所有可捕获目标
+pub use targets::get_main_display; // 获取主显示器
 pub use targets::{Display, Window}; // 显示器和窗口类型
 pub use utils::has_permission; // 检查是否有屏幕捕获权限
 pub use utils::is_supported; // 检查当前平台是否支持
